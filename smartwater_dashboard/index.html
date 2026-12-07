@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmartWater · Telemetria da água</title>
+  <link rel="stylesheet" href="css/style.css?v=led1">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
+  <script src="js/config.js?v=frontend1" defer></script>
+  <script src="js/auth.js?v=led1" defer></script>
+  <script src="js/led.js?v=led1" defer></script>
+  <script src="js/dashboard.js?v=frontend1" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Página inicial do SmartWater"><span class="logo" aria-hidden="true">◈</span> SmartWater</a>
+      <div class="actions">
+        <button id="themeBtn" class="quiet" type="button" aria-pressed="false">Tema escuro</button>
+        <button id="logoutBtn" class="quiet" type="button" hidden>Sair</button>
+      </div>
+    </header>
+    <section id="sessionPanel" class="auth">
+      <aside class="hero">
+        <div class="ripples" aria-hidden="true"><span></span><span></span><span></span><b></b></div>
+        <div class="hero-copy"><span class="eyebrow">SMARTWATER · TELEMETRIA</span><h2 id="heroTitle">A qualidade da água, em um só lugar.</h2></div>
+      </aside>
+      <div class="form-wrap">
+        <div id="loginPanel" class="form">
+          <h1>Acessar o painel</h1>
+          <p id="sessionMessage" role="status">Entre para acessar seu local monitorado.</p>
+          <button id="loginBtn" class="primary" type="button">Entrar <span aria-hidden="true">→</span></button>
+          <p>Primeiro acesso? <button id="showEnroll" class="link" type="button">Criar conta</button></p>
+        </div>
+        <form id="enrollPanel" class="form" hidden>
+          <h1>Criar conta</h1>
+          <p>Informe seu e-mail e o ID do projeto para receber uma senha temporária.</p>
+          <label for="enrollEmail">E-mail</label>
+          <input id="enrollEmail" type="email" autocomplete="email" placeholder="operador@exemplo.com" required maxlength="254">
+          <label for="enrollCode">ID do projeto</label>
+          <input id="enrollCode" required maxlength="63" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="aquaponia-utfpr">
+          <button class="primary" type="submit">Enviar senha temporária <span aria-hidden="true">→</span></button>
+          <p id="enrollMessage" role="status" class="form-status"></p>
+          <p>Já tem conta? <button id="showLogin" class="link" type="button">Voltar ao login</button></p>
+        </form>
+      </div>
+    </section>
+    <section class="wrap" hidden>
+      <header class="dash-head">
+        <div><span class="eyebrow">VISÃO GERAL</span><h1 id="tenantLabel"></h1><p>Última leitura <span id="lastUpdate">—</span></p></div>
+        <div class="actions"><span class="pill" id="apiStatus" role="status">Conectando à API</span><span class="pill" id="telemetryStatus">Aguardando leituras</span></div>
+      </header>
+      <section aria-label="Sensores" id="sensors" class="metrics"></section>
+      <section id="ledPanel" class="history led-panel" aria-labelledby="ledTitle" hidden>
+        <div>
+          <h2 id="ledTitle">Atuadores · LED de demonstração</h2>
+          <p id="ledStatus" role="status">Aguardando o ESP32</p>
+        </div>
+        <button id="ledButton" class="primary" type="button" disabled>Ligar LED</button>
+      </section>
+      <section class="history" aria-labelledby="historyTitle">
+        <header class="chart-head">
+          <div><h2 id="historyTitle">Histórico</h2><p id="chartLabel"></p></div>
+          <div class="actions">
+            <label for="historyPeriod">Período</label>
+            <select id="historyPeriod"><option value="recent">Últimas leituras</option><option value="1">24 horas</option><option value="7">7 dias</option><option value="30">30 dias</option></select>
+            <button id="csvBtn" type="button" class="quiet">Baixar histórico em CSV</button>
+          </div>
+        </header>
+        <p id="historyStatus" role="status"></p>
+        <div class="chart-area" id="chartArea"><canvas id="historyChart" role="img" aria-label="Histórico do sensor selecionado"></canvas></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

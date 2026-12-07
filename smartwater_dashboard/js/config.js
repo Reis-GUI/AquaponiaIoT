@@ -1,0 +1,1 @@
+window.SMARTWATER = {"apiUrl":"https://b56tzkaej9.execute-api.sa-east-1.amazonaws.com","cognitoUrl":"https://smartwater-br-452857281029.auth.sa-east-1.amazoncognito.com","clientId":"2tu5b9dkspupr038pmvn31enoc"};
