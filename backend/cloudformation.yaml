@@ -1,0 +1,649 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: SmartWater - painel privado por local em sa-east-1
+Parameters:
+  LoginDomain:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9-]{0,61}[a-z0-9]'
+  LedEndpoint:
+    Type: String
+    Default: ''
+    AllowedPattern: '(^$|[a-z0-9-]+-ats\.iot\.sa-east-1\.amazonaws\.com)'
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  SiteAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Ref AWS::StackName
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  Site:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !Ref SiteAccess
+            S3OriginConfig: {OriginAccessIdentity: ''}
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Site}'
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolTier: ESSENTIALS
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      UsernameConfiguration: {CaseSensitive: false}
+  Domain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref LoginDomain
+      UserPoolId: !Ref Users
+      ManagedLoginVersion: 2
+  WebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: [!Sub 'https://${Site.DomainName}/', 'https://smartwater-iot.netlify.app/']
+      LogoutURLs: [!Sub 'https://${Site.DomainName}/', 'https://smartwater-iot.netlify.app/']
+      AccessTokenValidity: 15
+      TokenValidityUnits: {AccessToken: minutes}
+  WebBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    DependsOn: Domain
+    Properties:
+      UserPoolId: !Ref Users
+      ClientId: !Ref WebClient
+      UseCognitoProvidedValues: true
+  Http:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Sub 'https://${Site.DomainName}', 'https://smartwater-iot.netlify.app']
+        AllowHeaders: [authorization, content-type]
+        AllowMethods: [GET, POST]
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Http
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 40, ThrottlingRateLimit: 20}
+  Auth:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Http
+      Name: Cognito
+      AuthorizerType: JWT
+      IdentitySource: ['$request.header.Authorization']
+      JwtConfiguration:
+        Audience: [!Ref WebClient]
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Users}'
+  ReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: ReadTelemetry
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['dynamodb:GetItem', 'dynamodb:Query']
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: 'iot:Publish'
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/aquaponia-utfpr/esp32-smartwater/led/set'
+  IngestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: IngestTelemetry
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CERT#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['TENANT#*', 'LED#aquaponia-utfpr']}
+  Read:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt ReadRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          LED_TENANT: aquaponia-utfpr
+          LED_DEVICE: esp32-smartwater
+          LED_ENDPOINT: !Sub 'https://${LedEndpoint}'
+      Timeout: 10
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import re
+          import uuid
+          from urllib.parse import urlsplit
+
+          import boto3
+
+
+          db = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE"]
+          SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+          CURSOR = re.compile(r"[0-9]{13}#[a-z0-9][a-z0-9-]{0,62}#[a-f0-9]{32}")
+
+          def led(event, subject, tenant, route):
+              device = os.environ.get("LED_DEVICE", "")
+              if tenant != os.environ.get("LED_TENANT") or not SLUG.fullmatch(device):
+                  return response(404, {"error": "Demonstração indisponível"})
+              access = db.get_item(
+                  TableName=TABLE, Key={"pk": {"S": f"USER#{subject}"}, "sk": {"S": "LED_ACCESS"}},
+                  ConsistentRead=True,
+              ).get("Item", {})
+              if access.get("tenant", {}).get("S") != tenant:
+                  return response(404, {"error": "Demonstração indisponível"})
+              key = {"pk": {"S": f"LED#{tenant}"}, "sk": {"S": device}}
+              if route == "GET /led":
+                  state = db.get_item(TableName=TABLE, Key=key, ConsistentRead=True).get("Item")
+                  return response(200, {"state": json.loads(state["reading"]["S"]) if state else None})
+              try:
+                  body = json.loads(event.get("body") or "")
+              except ValueError:
+                  return response(400, {"error": "Comando inválido"})
+              if not isinstance(body, dict) or set(body) != {"on"} or type(body["on"]) is not bool:
+                  return response(400, {"error": "Comando inválido"})
+              endpoint = os.environ.get("LED_ENDPOINT", "")
+              if urlsplit(endpoint).scheme != "https" or not urlsplit(endpoint).hostname:
+                  return response(503, {"error": "Demonstração sem configuração MQTT"})
+              command_id = uuid.uuid4().hex
+              boto3.client("iot-data", endpoint_url=endpoint).publish(
+                  topic=f"smartwater/v2/{tenant}/{device}/led/set",
+                  qos=0, retain=False,
+                  payload=(command_id + ":" + ("1" if body["on"] else "0")).encode(),
+              )
+              return response(202, {"id": command_id})
+
+
+          def response(status, data):
+              return {
+                  "statusCode": status,
+                  "headers": {"content-type": "application/json", "cache-control": "no-store"},
+                  "body": json.dumps(data, separators=(",", ":")),
+              }
+
+
+          def handler(event, context):
+              claims = event.get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+              subject = claims.get("sub")
+              if not subject or claims.get("token_use") != "access":
+                  return response(401, {"error": "Sessão inválida"})
+
+              member = db.get_item(
+                  TableName=TABLE,
+                  Key={"pk": {"S": f"USER#{subject}"}, "sk": {"S": "MEMBERSHIP"}},
+                  ConsistentRead=True,
+              ).get("Item", {})
+              tenant = member.get("tenant", {}).get("S", "")
+              if not SLUG.fullmatch(tenant):
+                  return response(403, {"error": "Conta sem local vinculado"})
+
+              route = event.get("routeKey")
+              if route == "GET /me":
+                  return response(200, {"tenant": tenant})
+              if route in ("GET /led", "POST /led"):
+                  return led(event, subject, tenant, route)
+              if route not in ("GET /history", "GET /latest"):
+                  return response(404, {"error": "Rota inexistente"})
+
+              params = event.get("queryStringParameters") or {}
+              limit = params.get("limit", "60") if route == "GET /history" else "1"
+              if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 250:
+                  return response(400, {"error": "Limite inválido"})
+              pk = {"S": f"TENANT#{tenant}"}
+              query = {
+                  "TableName": TABLE,
+                  "KeyConditionExpression": "pk = :tenant",
+                  "ExpressionAttributeValues": {":tenant": pk},
+                  "ScanIndexForward": False,
+                  "ConsistentRead": True,
+                  "Limit": int(limit),
+              }
+              if route == "GET /history" and "cursor" in params:
+                  cursor = params["cursor"]
+                  if not CURSOR.fullmatch(cursor):
+                      return response(400, {"error": "Cursor inválido"})
+                  query["ExclusiveStartKey"] = {"pk": pk, "sk": {"S": cursor}}
+
+              page = db.query(**query)
+              items = [json.loads(row["reading"]["S"]) for row in page.get("Items", [])]
+              if route == "GET /latest":
+                  return response(200, {"item": items[0] if items else None})
+              cursor = page.get("LastEvaluatedKey", {}).get("sk", {}).get("S")
+              return response(200, {"items": items, "nextCursor": cursor})
+  Ingest:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt IngestRole.Arn
+      Environment: {Variables: {TABLE: !Ref Table}}
+      Timeout: 10
+      Code:
+        ZipFile: |
+          import hashlib
+          import json
+          import math
+          import os
+          import re
+
+          import boto3
+
+
+          db = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE"]
+          TOPIC = re.compile(r"smartwater/v2/([a-z0-9][a-z0-9-]{0,62})/([a-z0-9][a-z0-9-]{0,62})/(telemetry|led/state)")
+          FIELDS = ("turbidity", "air_temp", "water_temp", "humidity", "tds", "flow", "ph", "dissolved_oxygen")
+
+
+          def handler(event, context):
+              topic = TOPIC.fullmatch(event.get("sourceTopic", ""))
+              payload = event.get("payload")
+              received = event.get("receivedAt")
+              if not topic or not isinstance(payload, dict) or type(received) is not int:
+                  return
+              if not 10**12 <= received < 10**13:
+                  return
+              tenant, device, channel = topic.groups()
+              principal = event.get("sourcePrincipal", "")
+              if not re.fullmatch(r"[a-f0-9]{64}", principal):
+                  return
+              binding = db.get_item(
+                  TableName=TABLE,
+                  Key={"pk": {"S": f"CERT#{principal}"}, "sk": {"S": "DEVICE"}},
+                  ConsistentRead=True,
+              ).get("Item", {})
+              root = f"smartwater/v2/{tenant}/{device}"
+              if channel == "led/state":
+                  if binding.get("ledTopic", {}).get("S") != root + "/led/state":
+                      return
+                  command = payload.get("id")
+                  if type(payload.get("on")) is not bool or not isinstance(command, str) or not re.fullmatch(r"(?:[a-f0-9]{32})?", command):
+                      return
+                  state = json.dumps({"id": command, "on": payload["on"], "receivedAt": received})
+                  try:
+                      db.put_item(TableName=TABLE, Item={
+                          "pk": {"S": f"LED#{tenant}"}, "sk": {"S": device}, "reading": {"S": state},
+                          "receivedAt": {"N": str(received)},
+                      }, ConditionExpression="attribute_not_exists(receivedAt) OR receivedAt <= :now",
+                          ExpressionAttributeValues={":now": {"N": str(received)}})
+                  except db.exceptions.ConditionalCheckFailedException:
+                      pass
+                  return
+              if binding.get("topic", {}).get("S") != root + "/telemetry":
+                  return
+              reading = {}
+              for field in FIELDS:
+                  value = payload.get(field)
+                  if type(value) in (int, float) and -1e12 <= value <= 1e12 and math.isfinite(value):
+                      reading[field] = value
+              if not reading:
+                  return
+              reading.update(timestamp=received, device=device)
+              body = json.dumps(reading, sort_keys=True, separators=(",", ":"))
+              fingerprint = hashlib.sha256(body.encode()).hexdigest()[:32]
+              db.put_item(
+                  TableName=TABLE,
+                  Item={
+                      "pk": {"S": f"TENANT#{tenant}"},
+                      "sk": {"S": f"{received:013d}#{device}#{fingerprint}"},
+                      "reading": {"S": body},
+                  },
+              )
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Http
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Read.Arn
+      PayloadFormatVersion: '2.0'
+  EnrollRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: EnrollOperators
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['cognito-idp:AdminCreateUser', 'cognito-idp:AdminGetUser']
+                Resource: !GetAtt Users.Arn
+              - Effect: Allow
+                Action: 'dynamodb:UpdateItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['INVITE#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['USER#*']}
+  Enroll:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt EnrollRole.Arn
+      Environment: {Variables: {TABLE: !Ref Table, POOL: !Ref Users}}
+      Timeout: 15
+      Code:
+        ZipFile: |
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+
+          db = boto3.client("dynamodb")
+          cognito = boto3.client("cognito-idp")
+          table = os.environ["TABLE"]
+          pool = os.environ["POOL"]
+
+
+          def reply(status, message):
+              return {
+                  "statusCode": status,
+                  "headers": {"content-type": "application/json", "cache-control": "no-store"},
+                  "body": json.dumps({"message": message}),
+              }
+
+
+          def handler(event, context):
+              body = event.get("body") or ""
+              if len(body) > 2048 or event.get("isBase64Encoded"):
+                  return reply(400, "Dados inválidos.")
+              try:
+                  data = json.loads(body)
+                  email = data["email"].strip().lower()
+                  code = data["projectId"].strip()
+              except (ValueError, KeyError, TypeError, AttributeError):
+                  return reply(400, "Informe o e-mail e o ID de acesso.")
+              if len(email) > 254 or not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", email):
+                  return reply(400, "Informe um e-mail válido.")
+              if not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", code):
+                  return reply(400, "ID de acesso inválido, expirado ou já utilizado.")
+
+              fixed_key = {"pk": {"S": "INVITE#PROJECT#" + code.lower()}, "sk": {"S": "ENROLLMENT"}}
+              now = int(time.time())
+              fixed = True
+              try:
+                  invite = db.update_item(
+                      TableName=table, Key=fixed_key,
+                      UpdateExpression="SET nextTry = :next",
+                      ConditionExpression="attribute_exists(tenant) AND (attribute_not_exists(nextTry) OR nextTry <= :now)",
+                      ExpressionAttributeValues={":now": {"N": str(now)}, ":next": {"N": str(now + 15)}},
+                      ReturnValues="ALL_NEW",
+                  )["Attributes"]
+              except db.exceptions.ConditionalCheckFailedException:
+                  fixed = False
+
+              key = {"pk": {"S": "INVITE#" + hashlib.sha256(code.encode()).hexdigest()}, "sk": {"S": "ENROLLMENT"}}
+              try:
+                  if fixed:
+                      email_hash = hashlib.sha256(email.encode()).hexdigest()
+                      db.update_item(
+                          TableName=table,
+                          Key={"pk": {"S": "INVITE#EMAIL#" + email_hash}, "sk": {"S": "RATE"}},
+                          UpdateExpression="SET nextTry = :next",
+                          ConditionExpression="attribute_not_exists(nextTry) OR nextTry <= :now",
+                          ExpressionAttributeValues={":now": {"N": str(now)}, ":next": {"N": str(now + 300)}},
+                      )
+                  elif len(code) == 32:
+                      invite = db.update_item(
+                          TableName=table, Key=key,
+                          UpdateExpression="SET reservedEmail = :email, nextTry = :next",
+                          ConditionExpression="expiresAt > :now AND attribute_not_exists(delivered) "
+                                              "AND (attribute_not_exists(reservedEmail) OR reservedEmail = :email) "
+                                              "AND (attribute_not_exists(nextTry) OR nextTry <= :now)",
+                          ExpressionAttributeValues={":email": {"S": email}, ":now": {"N": str(now)}, ":next": {"N": str(now + 120)}},
+                          ReturnValues="ALL_NEW",
+                      )["Attributes"]
+                  else:
+                      return reply(400, "ID de projeto inválido ou aguardando nova tentativa.")
+              except db.exceptions.ConditionalCheckFailedException:
+                  return reply(400, "ID de acesso inválido, expirado, já utilizado ou aguardando nova tentativa.")
+
+              tenant = invite["tenant"]["S"]
+              try:
+                  try:
+                      cognito.admin_create_user(
+                          UserPoolId=pool, Username=email, MessageAction="SUPPRESS",
+                          UserAttributes=[{"Name": "email", "Value": email}],
+                      )
+                  except cognito.exceptions.UsernameExistsException:
+                      pass
+                  user = cognito.admin_get_user(UserPoolId=pool, Username=email)
+                  sub = next(attr["Value"] for attr in user["UserAttributes"] if attr["Name"] == "sub")
+                  db.put_item(
+                      TableName=table,
+                      Item={"pk": {"S": f"USER#{sub}"}, "sk": {"S": "MEMBERSHIP"}, "tenant": {"S": tenant}},
+                      ConditionExpression="attribute_not_exists(pk) OR tenant = :tenant",
+                      ExpressionAttributeValues={":tenant": {"S": tenant}},
+                  )
+                  if user["UserStatus"] == "FORCE_CHANGE_PASSWORD":
+                      cognito.admin_create_user(
+                          UserPoolId=pool, Username=email, MessageAction="RESEND",
+                          DesiredDeliveryMediums=["EMAIL"], UserAttributes=[{"Name": "email", "Value": email}],
+                      )
+                  if not fixed:
+                      db.update_item(
+                          TableName=table, Key=key,
+                          UpdateExpression="SET delivered = :done",
+                          ExpressionAttributeValues={":done": {"BOOL": True}},
+                      )
+              except db.exceptions.ConditionalCheckFailedException:
+                  return reply(409, "Não foi possível vincular esta conta. Fale com o administrador.")
+              except ClientError as error:
+                  print("Enrollment failed:", error.response.get("Error", {}).get("Code", "unknown"))
+                  return reply(503, "Não foi possível concluir agora. Tente novamente em alguns minutos.")
+              return reply(200, "Cadastro concluído. Confira o e-mail ou entre com sua senha atual.")
+  EnrollIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Http
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Enroll.Arn
+      PayloadFormatVersion: '2.0'
+  EnrollRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /enroll
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${EnrollIntegration}'
+  InvokeEnroll:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Enroll
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/enroll'
+  MeRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /me
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  HistoryRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /history
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  LatestRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /latest
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeRead:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/GET/*'
+  LedReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /led
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  LedWriteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /led
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeLed:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/led'
+  IoTRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/+/+/telemetry'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Ingest.Arn}
+  InvokeIngest:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt IoTRule.Arn
+  LedRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/aquaponia-utfpr/esp32-smartwater/led/state'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Ingest.Arn}
+  InvokeLedRule:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt LedRule.Arn
+Outputs:
+  DashboardUrl: {Value: !Sub 'https://${Site.DomainName}/'}
+  SiteBucket: {Value: !Ref SiteBucket}
+  ApiUrl: {Value: !GetAtt Http.ApiEndpoint}
+  CognitoUrl: {Value: !Sub 'https://${LoginDomain}.auth.${AWS::Region}.amazoncognito.com'}
+  ClientId: {Value: !Ref WebClient}
+  UserPoolId: {Value: !Ref Users}
+  TableName: {Value: !Ref Table}

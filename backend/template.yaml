@@ -1,0 +1,368 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: SmartWater - painel privado por local em sa-east-1
+Parameters:
+  LoginDomain:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9-]{0,61}[a-z0-9]'
+  LedEndpoint:
+    Type: String
+    Default: ''
+    AllowedPattern: '(^$|[a-z0-9-]+-ats\.iot\.sa-east-1\.amazonaws\.com)'
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  SiteAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Ref AWS::StackName
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  Site:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !Ref SiteAccess
+            S3OriginConfig: {OriginAccessIdentity: ''}
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Site}'
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolTier: ESSENTIALS
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+      UsernameConfiguration: {CaseSensitive: false}
+  Domain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref LoginDomain
+      UserPoolId: !Ref Users
+      ManagedLoginVersion: 2
+  WebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid]
+      SupportedIdentityProviders: [COGNITO]
+      CallbackURLs: [!Sub 'https://${Site.DomainName}/', 'https://smartwater-iot.netlify.app/']
+      LogoutURLs: [!Sub 'https://${Site.DomainName}/', 'https://smartwater-iot.netlify.app/']
+      AccessTokenValidity: 15
+      TokenValidityUnits: {AccessToken: minutes}
+  WebBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    DependsOn: Domain
+    Properties:
+      UserPoolId: !Ref Users
+      ClientId: !Ref WebClient
+      UseCognitoProvidedValues: true
+  Http:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Sub 'https://${Site.DomainName}', 'https://smartwater-iot.netlify.app']
+        AllowHeaders: [authorization, content-type]
+        AllowMethods: [GET, POST]
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Http
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 40, ThrottlingRateLimit: 20}
+  Auth:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Http
+      Name: Cognito
+      AuthorizerType: JWT
+      IdentitySource: ['$request.header.Authorization']
+      JwtConfiguration:
+        Audience: [!Ref WebClient]
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Users}'
+  ReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: ReadTelemetry
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['dynamodb:GetItem', 'dynamodb:Query']
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: 'iot:Publish'
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/aquaponia-utfpr/esp32-smartwater/led/set'
+  IngestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: IngestTelemetry
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CERT#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['TENANT#*', 'LED#aquaponia-utfpr']}
+  Read:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt ReadRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          LED_TENANT: aquaponia-utfpr
+          LED_DEVICE: esp32-smartwater
+          LED_ENDPOINT: !Sub 'https://${LedEndpoint}'
+      Timeout: 10
+      Code:
+        ZipFile: |
+          __API_CODE__
+  Ingest:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt IngestRole.Arn
+      Environment: {Variables: {TABLE: !Ref Table}}
+      Timeout: 10
+      Code:
+        ZipFile: |
+          __INGEST_CODE__
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Http
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Read.Arn
+      PayloadFormatVersion: '2.0'
+  EnrollRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: EnrollOperators
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['cognito-idp:AdminCreateUser', 'cognito-idp:AdminGetUser']
+                Resource: !GetAtt Users.Arn
+              - Effect: Allow
+                Action: 'dynamodb:UpdateItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['INVITE#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['USER#*']}
+  Enroll:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt EnrollRole.Arn
+      Environment: {Variables: {TABLE: !Ref Table, POOL: !Ref Users}}
+      Timeout: 15
+      Code:
+        ZipFile: |
+          __ENROLL_CODE__
+  EnrollIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Http
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Enroll.Arn
+      PayloadFormatVersion: '2.0'
+  EnrollRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /enroll
+      AuthorizationType: NONE
+      Target: !Sub 'integrations/${EnrollIntegration}'
+  InvokeEnroll:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Enroll
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/enroll'
+  MeRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /me
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  HistoryRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /history
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  LatestRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /latest
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeRead:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/GET/*'
+  LedReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /led
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  LedWriteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /led
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeLed:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/led'
+  IoTRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/+/+/telemetry'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Ingest.Arn}
+  InvokeIngest:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt IoTRule.Arn
+  LedRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/aquaponia-utfpr/esp32-smartwater/led/state'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Ingest.Arn}
+  InvokeLedRule:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt LedRule.Arn
+Outputs:
+  DashboardUrl: {Value: !Sub 'https://${Site.DomainName}/'}
+  SiteBucket: {Value: !Ref SiteBucket}
+  ApiUrl: {Value: !GetAtt Http.ApiEndpoint}
+  CognitoUrl: {Value: !Sub 'https://${LoginDomain}.auth.${AWS::Region}.amazoncognito.com'}
+  ClientId: {Value: !Ref WebClient}
+  UserPoolId: {Value: !Ref Users}
+  TableName: {Value: !Ref Table}
