@@ -27,7 +27,6 @@ public:
     // pela rotina de calibração de pH via Serial.
     float getPhRawVoltage();
     float getDoRawVoltageMv();   // tensao instantanea do sensor de OD (mV), sem filtro
-    void setPhCalibration(float slope, float offset);
 
 private:
     DHT_Unified dht;
