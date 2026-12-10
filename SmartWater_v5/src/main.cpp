@@ -6,7 +6,6 @@
 #include "TimeService.h"
 #include "AwsIot.h"
 #include "AwsCerts.h"
-#include "Calibration.h"
 #include <Wire.h>
 #include "RTClib.h"
 
@@ -19,7 +18,6 @@
 SensorsDriver sensors;
 SDDriver sd;
 RTC_DS3231 rtc;
-Calibration calibration;
 
 // ===== CONFIG =====
 #define MAX_CHART_POINTS 50
@@ -95,27 +93,7 @@ struct ChunkState {
   String lastTDS;
 };
 
-// ===== CALIBRAÇÃO VIA SERIAL =====
-// Abra o Monitor Serial (115200 baud) e envie um dos comandos abaixo
-// (Enter no final). A calibração fica salva na memória (NVS) do ESP32,
-// então sobrevive a reinicializações.
-//
-//   CALPH7   -> sonda de pH mergulhada na solução tampão pH 7.0
-//   CALPH4   -> sonda de pH mergulhada na solução tampão pH 4.0
-//              (envie CALPH7 primeiro, depois troque a solução e envie CALPH4)
-//   CALSHOW  -> mostra a calibração atualmente salva
-//   CALRESET -> volta pros valores de fábrica
-bool watchPhVoltage = false;
-unsigned long lastWatchPrint = 0;
-float phPoint7Voltage = NAN;
 String serialBuffer = "";
-
-void printCalibration() {
-  PhCalibration phCal = calibration.getPh();
-  Serial.println("---- Calibracao atual ----");
-  Serial.printf("pH: slope=%.4f offset=%.4f\n", phCal.slope, phCal.offset);
-  Serial.println("---------------------------");
-}
 
 void handleCalibrationCommand(String cmd) {
   cmd.trim();
@@ -123,31 +101,7 @@ void handleCalibrationCommand(String cmd) {
 
   if (cmd.length() == 0) return;
 
-  if (cmd == "CALPH7") {
-    phPoint7Voltage = sensors.getPhRawVoltage();
-    Serial.printf("Ponto pH 7.0 capturado: %.4f V. Troque para a solucao pH 4.0 e envie CALPH4\n", phPoint7Voltage);
-
-  } else if (cmd == "CALPH4") {
-    if (isnan(phPoint7Voltage)) {
-      Serial.println("Erro: capture o ponto CALPH7 primeiro.");
-      return;
-    }
-
-    float phPoint4Voltage = sensors.getPhRawVoltage();
-
-    float slope = (4.0f - 7.0f) / (phPoint4Voltage - phPoint7Voltage);
-    float offset = 7.0f - slope * phPoint7Voltage;
-
-    sensors.setPhCalibration(slope, offset);
-    calibration.savePh(slope, offset);
-
-    Serial.printf("Calibracao de pH concluida! slope=%.4f offset=%.4f\n", slope, offset);
-    phPoint7Voltage = NAN;
-
-  } else if (cmd == "CALSHOW") {
-    printCalibration();
-
-  } else if (cmd.startsWith("SETTIME")) {
+   if (cmd.startsWith("SETTIME")) {
     // Uso: SETTIME AAAA MM DD HH MM SS  (ex: SETTIME 2026 07 30 14 32 00)
     int year, month, day, hour, minute, second;
     int parsed = sscanf(cmd.c_str(), "SETTIME %d %d %d %d %d %d",
@@ -162,26 +116,13 @@ void handleCalibrationCommand(String cmd) {
     Serial.printf("RTC ajustado manualmente para %04d-%02d-%02d %02d:%02d:%02d\n",
                   year, month, day, hour, minute, second);
 
-   } else if (cmd == "PHWATCH") {
-    watchPhVoltage = !watchPhVoltage;
-    Serial.println(watchPhVoltage
-      ? "Monitorando tensao do pH a cada 2s. Envie PHWATCH de novo para parar."
-      : "Parou de monitorar.");
-
   } else if (cmd == "WIFIRESET") {
     Serial.println("Apagando rede WiFi salva e reiniciando. O portal de configuracao vai abrir.");
     wifi.resetCredentials();
     delay(500);
     ESP.restart();
-
-  } else if (cmd == "CALRESET") {
-    calibration.resetToDefaults();
-    PhCalibration phCal = calibration.getPh();
-    sensors.setPhCalibration(phCal.slope, phCal.offset);
-    Serial.println("Calibracao resetada para os valores de fabrica.");
-
   } else {
-    Serial.println("Comando desconhecido. Use: CALPH7, CALPH4, CALSHOW, CALRESET, SETTIME, PHWATCH ou WIFIRESET");
+    Serial.println("Comando desconhecido. Use:  SETTIME ou WIFIRESET");
   }
 }
 
@@ -226,11 +167,6 @@ void setup() {
 
   sensors.begin();
 
-  calibration.begin();
-  PhCalibration phCal = calibration.getPh();
-  sensors.setPhCalibration(phCal.slope, phCal.offset);
-  printCalibration();
-
   // WiFi: usa a rede salva ou abre o portal AP para configurar
   if (!wifi.begin(WIFI_AP_NAME, WIFI_AP_PASSWORD, WIFI_PORTAL_TIMEOUT_S)) {
     Serial.println("Sem WiFi. Reiniciando para tentar de novo...");
@@ -263,7 +199,7 @@ void setup() {
 }
 
 // ===== LOOP =====
-const unsigned long PUBLISH_INTERVAL_MS = 300000;
+const unsigned long PUBLISH_INTERVAL_MS = 30000;
 unsigned long lastPublish = 0;
 
 void loop() {
@@ -271,13 +207,6 @@ void loop() {
   handleSerialInput();
   sensors.updateDissolvedOxygenFilter();  // mantém o filtro do sensor de OD rodando (100 Hz, sem bloquear)
 
-  if (watchPhVoltage) {
-    unsigned long nowWatch = millis();
-    if (nowWatch - lastWatchPrint >= 2000) {
-      lastWatchPrint = nowWatch;
-      Serial.printf("pH tensao crua: %.4f V\n", sensors.getPhRawVoltage());
-    }
-  }
 
   // Se ficar muito tempo sem WiFi (ex.: a rede mudou ou a senha foi trocada),
   // reinicia: no boot a conexao falha e o portal AP abre para reconfigurar.
