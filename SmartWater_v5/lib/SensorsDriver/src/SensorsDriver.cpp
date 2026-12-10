@@ -14,8 +14,8 @@
 // Calibração de 1 ponto, FIXA no firmware. Valores obtidos com a sonda no ar
 // (saturada), lidos com analogReadMilliVolts() e o filtro abaixo.
 // Se trocar a membrana/solução da sonda, refaça a medição e atualize aqui.
-#define DO_CAL_V_MV          838.6f   // tensão (mV) da sonda saturada
-#define DO_CAL_T_C           27.07f   // temperatura (°C) em que essa tensão foi medida
+#define DO_CAL_V_MV 193.7f //mV
+#define DO_CAL_T_C  23.94f // temperatura (°C) em que essa tensão foi medida
 #define DO_TEMP_COMP_MV_PER_C 35.0f   // variação da tensão de saturação por °C (padrão DFRobot)
 
 // Filtro digital: amostragem a 100 Hz, mediana de 5 e dois passa-baixas
@@ -43,6 +43,7 @@ void SensorsDriver::begin() {
     dht.begin();
     ds18.begin();
     analogSetPinAttenuation(doPin, ADC_11db);  // faixa ~0 a 3,1 V para o sensor de OD
+    analogSetPinAttenuation(phPin, ADC_11db);  // faixa ~0 a 3,1 V para o sensor de pH
     warmUpDoFilter();
 }
 
@@ -106,23 +107,29 @@ float SensorsDriver::getFlow() {
   
 }
 
-float SensorsDriver::getPhRawVoltage() {
-  const int numSamples = 20;
-  long sum = 0;
+static constexpr float PH7_MV = 2211.2f; // Exemplo. Use o valor medido em pH 7.
+static constexpr float PH4_MV = 2353.0f; // Exemplo. Use o valor medido em pH 4.
 
-  for (int i = 0; i < numSamples; i++) {
-    sum += analogRead(phPin);
-    delay(5);
+float SensorsDriver::getPhRawVoltage() {
+  constexpr int amostras = 32;
+  uint32_t somaMv = 0;
+
+  for (int i = 0; i < amostras; i++) {
+    somaMv += analogReadMilliVolts(phPin);
+    delay(10);
   }
 
-  float avgAdc = sum / (float)numSamples;
-  return avgAdc * (VREF / 4095.0);
+  return static_cast<float>(somaMv) / amostras / 1000.0f;
 }
 
 float SensorsDriver::getPH() {
-  float voltage = getPhRawVoltage();
-  return phSlope * voltage + phOffset;
+  const float mv = getPhRawVoltage() * 1000.0f;
+
+  Serial.printf("pH: %.1f mV | ponto pH 4: %.1f mV\n", mv, PH4_MV);
+  
+  return 7.0f + (mv - PH7_MV) * (4.0f - 7.0f) / (PH4_MV - PH7_MV);
 }
+
 
 // ---------- Oxigênio dissolvido ----------
 
@@ -231,9 +238,4 @@ float SensorsDriver::getDissolvedOxygen(float waterTempC) {
 
 float SensorsDriver::getDissolvedOxygen() {
   return getDissolvedOxygen(getWaterTemperature());
-}
-
-void SensorsDriver::setPhCalibration(float slope, float offset) {
-  phSlope = slope;
-  phOffset = offset;
 }
