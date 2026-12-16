@@ -9,19 +9,22 @@ import boto3
 
 db = boto3.client("dynamodb")
 TABLE = os.environ["TABLE"]
+LEGACY_TOPIC = "smartwater/telemetry"
 TOPIC = re.compile(r"smartwater/v2/([a-z0-9][a-z0-9-]{0,62})/([a-z0-9][a-z0-9-]{0,62})/(telemetry|led/state)")
 FIELDS = ("turbidity", "air_temp", "water_temp", "humidity", "tds", "flow", "ph", "dissolved_oxygen")
 
 
 def handler(event, context):
-    topic = TOPIC.fullmatch(event.get("sourceTopic", ""))
+    source = event.get("sourceTopic", "")
+    topic = TOPIC.fullmatch(source)
+    legacy = source == LEGACY_TOPIC and event.get("sourceClient") == "esp32-smartwater"
     payload = event.get("payload")
     received = event.get("receivedAt")
-    if not topic or not isinstance(payload, dict) or type(received) is not int:
+    if not (topic or legacy) or not isinstance(payload, dict) or type(received) is not int:
         return
     if not 10**12 <= received < 10**13:
         return
-    tenant, device, channel = topic.groups()
+    tenant, device, channel = topic.groups() if topic else ("aquaponia-utfpr", "esp32-smartwater", "telemetry")
     principal = event.get("sourcePrincipal", "")
     if not re.fullmatch(r"[a-f0-9]{64}", principal):
         return
@@ -47,7 +50,8 @@ def handler(event, context):
         except db.exceptions.ConditionalCheckFailedException:
             pass
         return
-    if binding.get("topic", {}).get("S") != root + "/telemetry":
+    binding_field, binding_topic = ("ledTopic", root + "/led/state") if legacy else ("topic", root + "/telemetry")
+    if binding.get(binding_field, {}).get("S") != binding_topic:
         return
     reading = {}
     for field in FIELDS:

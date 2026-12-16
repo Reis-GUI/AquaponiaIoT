@@ -11,11 +11,9 @@
 #define phPin 36
 
 // ===== Oxigênio dissolvido (sensor analógico galvânico, tipo DFRobot SEN0237) =====
-// Calibração de 1 ponto, FIXA no firmware. Valores obtidos com a sonda no ar
-// (saturada), lidos com analogReadMilliVolts() e o filtro abaixo.
-// Se trocar a membrana/solução da sonda, refaça a medição e atualize aqui.
-#define DO_CAL_V_MV 193.7f //mV
-#define DO_CAL_T_C  23.94f // temperatura (°C) em que essa tensão foi medida
+// Calibracao de 1 ponto recebida pela aplicacao e persistida em NVS.
+// A referencia fisica deve ser aferida novamente apos trocar a membrana/solucao.
+static const MeasurementValues DEFAULT_CALIBRATION;
 #define DO_TEMP_COMP_MV_PER_C 35.0f   // variação da tensão de saturação por °C (padrão DFRobot)
 
 // Filtro digital: amostragem a 100 Hz, mediana de 5 e dois passa-baixas
@@ -34,7 +32,7 @@ static const uint16_t DO_TABLE[41] = {
     6410
 };
 
-SensorsDriver::SensorsDriver() 
+SensorsDriver::SensorsDriver()
 : dht(DHTPIN, DHTTYPE),
   oneWire(DS18PIN),
   ds18(&oneWire) {}
@@ -67,7 +65,7 @@ float SensorsDriver::getWaterTemperature(){
 
 float SensorsDriver::getTDS() {
   int adcValue = analogRead(TDSPIN);
-  float voltage = adcValue * (VREF / 4095.0); 
+  float voltage = adcValue * (VREF / 4095.0);
   float temperature = getWaterTemperature();
 
   if (isnan(temperature)) return NAN;
@@ -97,18 +95,16 @@ float SensorsDriver::getTurbidity() {
 
   ntu = constrain(ntu, 0, 3000);
   return ntu / 10;*/
-  return 0;
+  return NAN; // Sonda desativada.
 }
 
 float SensorsDriver::getFlow() {
   float analogValue = analogRead(flowPin);
 
   return (analogValue / 4095.0) * 100.0;
-  
+
 }
 
-static constexpr float PH7_MV = 2211.2f; // Exemplo. Use o valor medido em pH 7.
-static constexpr float PH4_MV = 2353.0f; // Exemplo. Use o valor medido em pH 4.
 
 float SensorsDriver::getPhRawVoltage() {
   constexpr int amostras = 32;
@@ -124,10 +120,9 @@ float SensorsDriver::getPhRawVoltage() {
 
 float SensorsDriver::getPH() {
   const float mv = getPhRawVoltage() * 1000.0f;
-
-  Serial.printf("pH: %.1f mV | ponto pH 4: %.1f mV\n", mv, PH4_MV);
-  
-  return 7.0f + (mv - PH7_MV) * (4.0f - 7.0f) / (PH4_MV - PH7_MV);
+  const MeasurementValues& cal = calibration ? *calibration : DEFAULT_CALIBRATION;
+  return cal.ph_reference_1 + (mv - cal.ph_voltage_1_mv)
+      * (cal.ph_reference_2 - cal.ph_reference_1) / (cal.ph_voltage_2_mv - cal.ph_voltage_1_mv);
 }
 
 
@@ -227,7 +222,8 @@ float SensorsDriver::getDissolvedOxygen(float waterTempC) {
   updateDissolvedOxygenFilter();   // garante que o filtro está inicializado/atualizado
   float voltageMv = doStage2;
 
-  float vSaturation = DO_CAL_V_MV + DO_TEMP_COMP_MV_PER_C * (waterTempC - DO_CAL_T_C);
+  const MeasurementValues& cal = calibration ? *calibration : DEFAULT_CALIBRATION;
+  float vSaturation = cal.od_reference_mv + DO_TEMP_COMP_MV_PER_C * (waterTempC - cal.od_reference_c);
   if (vSaturation <= 0.0f) return NAN;
 
   float doMicrogramsPerL = voltageMv * doSaturationUgL(waterTempC) / vSaturation;

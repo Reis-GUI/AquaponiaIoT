@@ -36,7 +36,7 @@ bool AwsIot::begin() {
     }
 
     client.setServer(endpoint, port);
-    client.setBufferSize(512); // JSON payload + MQTT overhead can exceed the 256B default
+    client.setBufferSize(768); // Telemetry and configuration reports, including the topic.
 
     // No username/token here: identity comes entirely from the
     // certificate presented during the TLS handshake above.
@@ -78,22 +78,58 @@ bool AwsIot::connected() {
 
 void AwsIot::loop() {
     client.loop();
-    if (!ledStateTopic || !client.connected()) return;
+    if (!client.connected()) return;
     const unsigned long now = millis();
-    if (!ledReportPending && now - ledReportedAt < 20000) return;
-    char state[64];
-    snprintf(state, sizeof(state), "{\"id\":\"%s\",\"on\":%s}",
-             lastLedCommand, digitalRead(ledPin) == HIGH ? "true" : "false");
-    ledReportPending = !client.publish(ledStateTopic, state, false);
-    ledReportedAt = now;
+    if (ledStateTopic && (ledReportPending || now - ledReportedAt >= 20000)) {
+        char state[64];
+        snprintf(state, sizeof(state), "{\"id\":\"%s\",\"on\":%s}",
+                 lastLedCommand, digitalRead(ledPin) == HIGH ? "true" : "false");
+        ledReportPending = !client.publish(ledStateTopic, state, false);
+        ledReportedAt = now;
+    }
+    if (!measurementConfig) return;
+    if ((configReportPending && now - configReportedAt >= 1000) || now - configReportedAt >= 60000) {
+        char report[400];
+        const int size = measurementReport(report, sizeof(report), measurementConfig->values());
+        configReportPending = size <= 0 || size >= static_cast<int>(sizeof(report))
+            || !client.publish(configStateTopic, report, false);
+        configReportedAt = now;
+    }
+    if ((configRequestPending && now - configRequestedAt >= 1000) || now - configRequestedAt >= 60000) {
+        char request[48];
+        snprintf(request, sizeof(request), "{\"version\":%lu}",
+                 static_cast<unsigned long>(measurementConfig->values().version));
+        configRequestPending = !client.publish(configRequestTopic, request, false);
+        configRequestedAt = now;
+    }
 }
 
 void AwsIot::configureLed(int pin, const char* commandTopic, const char* stateTopic) {
     ledPin = pin;
     ledCommandTopic = commandTopic;
     ledStateTopic = stateTopic;
+    configureCallback();
+}
+
+void AwsIot::configureMeasurements(MeasurementConfig& config, const char* commandTopic,
+    const char* requestTopic, const char* stateTopic) {
+    measurementConfig = &config;
+    configCommandTopic = commandTopic;
+    configRequestTopic = requestTopic;
+    configStateTopic = stateTopic;
+    configureCallback();
+}
+
+void AwsIot::configureCallback() {
     client.setCallback([this](char* incomingTopic, uint8_t* payload, unsigned int size) {
-        receiveLed(incomingTopic, payload, size);
+        if (ledCommandTopic) receiveLed(incomingTopic, payload, size);
+        if (measurementConfig && strcmp(incomingTopic, configCommandTopic) == 0
+            && measurementConfig->accept(payload, size)) {
+            configReportPending = true;
+            Serial.printf("Configuracao aplicada: versao %lu, intervalo %lu ms\n",
+                static_cast<unsigned long>(measurementConfig->values().version),
+                static_cast<unsigned long>(measurementConfig->values().publish_interval_ms));
+        }
     });
 }
 
@@ -101,6 +137,11 @@ void AwsIot::subscribeLed() {
     if (ledCommandTopic) {
         client.subscribe(ledCommandTopic, 0);
         ledReportPending = true;
+    }
+    if (configCommandTopic) {
+        client.subscribe(configCommandTopic, 1);
+        configReportPending = true;
+        configRequestPending = true;
     }
 }
 

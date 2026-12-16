@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SmartWater · Telemetria da água</title>
-  <link rel="stylesheet" href="css/style.css?v=led1">
+  <link rel="stylesheet" href="css/style.css?v=roles1">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" defer></script>
   <script src="js/config.js?v=frontend1" defer></script>
-  <script src="js/auth.js?v=led1" defer></script>
+  <script src="js/auth.js?v=roles1" defer></script>
   <script src="js/led.js?v=led1" defer></script>
-  <script src="js/dashboard.js?v=frontend1" defer></script>
+  <script src="js/users.js?v=roles1" defer></script>
+  <script src="js/measurement-settings.js?v=roles2" defer></script>
+  <script src="js/dashboard.js?v=roles1" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -50,6 +52,11 @@
         <div><span class="eyebrow">VISÃO GERAL</span><h1 id="tenantLabel"></h1><p>Última leitura <span id="lastUpdate">—</span></p></div>
         <div class="actions"><span class="pill" id="apiStatus" role="status">Conectando à API</span><span class="pill" id="telemetryStatus">Aguardando leituras</span></div>
       </header>
+      <div class="measurement-toolbar">
+        <button id="measurementButton" class="quiet" type="button" aria-haspopup="dialog">Configurar parâmetros de medição</button>
+        <button id="usersButton" class="quiet" type="button" aria-haspopup="dialog" hidden>Gerenciar usuários</button>
+        <p id="measurementState" role="status"></p>
+      </div>
       <section aria-label="Sensores" id="sensors" class="metrics"></section>
       <section id="ledPanel" class="history led-panel" aria-labelledby="ledTitle" hidden>
         <div>
@@ -60,17 +67,57 @@
       </section>
       <section class="history" aria-labelledby="historyTitle">
         <header class="chart-head">
-          <div><h2 id="historyTitle">Histórico</h2><p id="chartLabel"></p></div>
+          <div><h2 id="historyTitle">Histórico</h2><p>Selecione os cartões para comparar até dois sensores por gráfico.</p></div>
           <div class="actions">
             <label for="historyPeriod">Período</label>
             <select id="historyPeriod"><option value="recent">Últimas leituras</option><option value="1">24 horas</option><option value="7">7 dias</option><option value="30">30 dias</option></select>
             <button id="csvBtn" type="button" class="quiet">Baixar histórico em CSV</button>
           </div>
         </header>
-        <p id="historyStatus" role="status"></p>
-        <div class="chart-area" id="chartArea"><canvas id="historyChart" role="img" aria-label="Histórico do sensor selecionado"></canvas></div>
+        <p id="historyEmpty" class="history-status" role="status" hidden>Selecione um sensor para criar um gráfico.</p>
+        <div id="historyPanels" class="history-panels"></div>
       </section>
     </section>
   </main>
+  <dialog id="usersDialog" class="settings-dialog" aria-labelledby="usersTitle">
+    <div class="settings-form">
+      <header class="settings-header">
+        <div><h2 id="usersTitle">Gerenciar usuários</h2><p>Visitantes consultam dados. Operadores também editam parâmetros. Administradores gerenciam os acessos.</p></div>
+        <button id="usersClose" class="dialog-close" type="button" aria-label="Fechar usuários">×</button>
+      </header>
+      <div class="settings-body">
+        <input type="search" id="userSearch" aria-label="Pesquisar por e-mail" placeholder="Pesquisar por e-mail" autocomplete="off">
+        <div id="userList"></div>
+      </div>
+      <footer class="settings-footer"><p id="usersStatus" role="status"></p><button id="usersSave" class="primary" type="button" disabled>Salvar alterações</button></footer>
+    </div>
+  </dialog>
+  <dialog id="measurementDialog" class="settings-dialog" aria-labelledby="measurementTitle" aria-describedby="measurementDescription">
+    <form id="measurementForm" class="settings-form">
+      <header class="settings-header">
+        <div><h2 id="measurementTitle">Parâmetros de medição</h2><p id="measurementDescription">Ajuste a coleta, os alertas e as referências de calibração.</p></div>
+        <button id="measurementClose" class="dialog-close" type="button" aria-label="Fechar configuração">×</button>
+      </header>
+      <div class="settings-body">
+        <p id="measurementNotice" class="settings-notice" role="status"></p>
+        <fieldset id="measurementFields" class="settings-fields"></fieldset>
+      </div>
+      <footer class="settings-footer">
+        <p id="measurementError" class="settings-error" role="alert"></p>
+        <button id="measurementSave" class="primary" type="submit">Salvar configurações</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="measurementConfirm" class="settings-dialog confirm-dialog" aria-labelledby="measurementConfirmTitle" aria-describedby="measurementConfirmDescription">
+    <div class="confirm-content">
+      <h2 id="measurementConfirmTitle">Fechar configuração?</h2>
+      <p id="measurementConfirmDescription">Você pode salvar as configurações ou sair sem salvar as alterações desta janela.</p>
+      <div class="confirm-actions">
+        <button id="measurementContinue" class="link" type="button">Continuar editando</button>
+        <button id="measurementDiscard" class="quiet" type="button">Sair sem salvar</button>
+        <button id="measurementConfirmSave" class="primary" type="button">Salvar configurações</button>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>

@@ -8,6 +8,12 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '(^$|[a-z0-9-]+-ats\.iot\.sa-east-1\.amazonaws\.com)'
+  TelegramSecretArn:
+    Type: String
+    Default: ''
+    Description: Optional secret ARN containing botToken and chatId. Enable only after reviewing existing alert rules.
+Conditions:
+  TelegramEnabled: !Not [!Equals [!Ref TelegramSecretArn, '']]
 Resources:
   Table:
     Type: AWS::DynamoDB::Table
@@ -148,6 +154,17 @@ Resources:
               - Effect: Allow
                 Action: 'iot:Publish'
                 Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/aquaponia-utfpr/esp32-smartwater/led/set'
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['CONFIG#aquaponia-utfpr', 'ROLES#aquaponia-utfpr']}
+              - Effect: Allow
+                Action: 'iot:Publish'
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/aquaponia-utfpr/esp32-smartwater/config/set'
+              - Effect: Allow
+                Action: ['cognito-idp:ListUsers', 'cognito-idp:AdminGetUser']
+                Resource: !GetAtt Users.Arn
   IngestRole:
     Type: AWS::IAM::Role
     Properties:
@@ -183,6 +200,10 @@ Resources:
           LED_TENANT: aquaponia-utfpr
           LED_DEVICE: esp32-smartwater
           LED_ENDPOINT: !Sub 'https://${LedEndpoint}'
+          USER_POOL: !Ref Users
+          CONFIG_TENANT: aquaponia-utfpr
+          CONFIG_DEVICE: esp32-smartwater
+          CONFIG_ENDPOINT: !Sub 'https://${LedEndpoint}'
       Timeout: 10
       Code:
         ZipFile: |
@@ -190,15 +211,220 @@ Resources:
           import os
           import re
           import uuid
+          import time
           from urllib.parse import urlsplit
 
           import boto3
+          from botocore.exceptions import BotoCoreError, ClientError
+          """Shared configuration contract for the API, MQTT synchronization and alerts."""
+          import copy
+          import json
+          import math
+
+
+          DEFAULT_SETTINGS = {
+              "publish_interval_ms": 30000, "poll_interval_ms": 10000, "stale_after_ms": 3600000,
+              "od_warning": 5.0, "od_critical": 3.0,
+              "ph_warning_low": 6.5, "ph_warning_high": 8.5,
+              "ph_critical_low": 5.5, "ph_critical_high": 9.5,
+              "tds_warning": 500.0, "turbidity_warning": 15.0, "turbidity_critical": 30.0,
+              "ph_reference_1": 7.0, "ph_voltage_1_mv": 2211.2,
+              "ph_reference_2": 4.0, "ph_voltage_2_mv": 2353.0,
+              "od_reference_mv": 193.7, "od_reference_c": 23.94,
+          }
+          HARDWARE_FIELDS = ("publish_interval_ms", "ph_reference_1", "ph_voltage_1_mv",
+                             "ph_reference_2", "ph_voltage_2_mv", "od_reference_mv", "od_reference_c")
+
+
+          def validate_settings(values):
+              if not isinstance(values, dict) or set(values) != set(DEFAULT_SETTINGS):
+                  raise ValueError("Informe todos os parâmetros de medição, sem campos adicionais.")
+              if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+                  raise ValueError("Todos os parâmetros devem ser números finitos.")
+              for key, minimum, maximum in (("publish_interval_ms", 5000, 86400000),
+                                            ("poll_interval_ms", 1000, 3600000),
+                                            ("stale_after_ms", 1000, 604800000)):
+                  if int(values[key]) != values[key] or not minimum <= values[key] <= maximum:
+                      raise ValueError("Intervalo inválido: " + key)
+              if not 0 <= values["od_critical"] < values["od_warning"] <= 30:
+                  raise ValueError("OD: o limite crítico deve ser menor que o de atenção (0 a 30 mg/L).")
+              if not 0 <= values["ph_critical_low"] < values["ph_warning_low"] < values["ph_warning_high"] < values["ph_critical_high"] <= 14:
+                  raise ValueError("pH: ordene os limites crítico inferior, atenção inferior, atenção superior e crítico superior.")
+              if not 0 < values["tds_warning"] <= 100000:
+                  raise ValueError("TDS: informe um limite maior que zero, até 100.000 ppm.")
+              if not 0 <= values["turbidity_warning"] < values["turbidity_critical"] <= 10000:
+                  raise ValueError("Turbidez: o limite de atenção deve ser menor que o crítico.")
+              if not all(0 <= values[key] <= 14 for key in ("ph_reference_1", "ph_reference_2")) or abs(values["ph_reference_1"] - values["ph_reference_2"]) < .01:
+                  raise ValueError("Use duas referências distintas de pH, entre 0 e 14.")
+              if not all(0 <= values[key] <= 3300 for key in ("ph_voltage_1_mv", "ph_voltage_2_mv")) or abs(values["ph_voltage_1_mv"] - values["ph_voltage_2_mv"]) < 1:
+                  raise ValueError("As tensões de pH devem ficar entre 0 e 3.300 mV e diferir em pelo menos 1 mV.")
+              if not 0 < values["od_reference_mv"] <= 3300 or not 0 <= values["od_reference_c"] <= 40:
+                  raise ValueError("OD: use uma tensão entre 0 e 3.300 mV e temperatura entre 0 e 40 °C.")
+              return dict(values)
+
+
+          def read_settings(db, table, tenant, device):
+              row = db.get_item(TableName=table, Key={"pk": {"S": "CONFIG#" + tenant}, "sk": {"S": device}},
+                                ConsistentRead=True).get("Item")
+              if not row:
+                  return {"version": 0, "settings": copy.deepcopy(DEFAULT_SETTINGS)}
+              return {"version": int(row["version"]["N"]), "settings": validate_settings(json.loads(row["settings"]["S"]))}
+
+
+          def hardware_settings(settings):
+              return {key: settings[key] for key in HARDWARE_FIELDS}
+
+
+          def hardware_matches(desired, reported):
+              if not isinstance(reported, dict) or set(reported) != set(HARDWARE_FIELDS):
+                  return False
+              return all(type(reported[key]) in (int, float) and math.isfinite(reported[key])
+                         and math.isclose(desired[key], reported[key], rel_tol=1e-6, abs_tol=.001)
+                         for key in HARDWARE_FIELDS)
+
+
+          def config_command(version, settings):
+              # Small, versioned wire format, parsed atomically by the ESP32 without a new library.
+              return ("SW1," + str(version) + "," + ",".join(format(settings[key], ".9g") for key in HARDWARE_FIELDS)).encode("ascii")
+
+
+          def sensor_level(key, value, settings):
+              if type(value) not in (int, float) or not math.isfinite(value):
+                  return None
+              if key == "dissolved_oxygen":
+                  return "danger" if value < settings["od_critical"] else "warn" if value < settings["od_warning"] else "good"
+              if key == "ph":
+                  return "danger" if value < settings["ph_critical_low"] or value > settings["ph_critical_high"] else "warn" if value < settings["ph_warning_low"] or value > settings["ph_warning_high"] else "good"
+              if key == "tds":
+                  return "warn" if value >= settings["tds_warning"] else "good"
+              if key == "turbidity":
+                  return "danger" if value >= settings["turbidity_critical"] else "warn" if value >= settings["turbidity_warning"] else "good"
+              return None
 
 
           db = boto3.client("dynamodb")
           TABLE = os.environ["TABLE"]
           SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
           CURSOR = re.compile(r"[0-9]{13}#[a-z0-9][a-z0-9-]{0,62}#[a-f0-9]{32}")
+
+          def get_row(pk, sk):
+              return db.get_item(TableName=TABLE, Key={"pk": {"S": pk}, "sk": {"S": sk}},
+                                 ConsistentRead=True).get("Item", {})
+
+
+          def user_role(subject, tenant):
+              access = get_row("USER#" + subject, "CONFIG_ACCESS")
+              legacy = access.get("tenant", {}).get("S") == tenant
+              if legacy and access.get("role", {}).get("S") == "owner":
+                  return "admin", True
+              row = get_row("ROLES#" + tenant, subject)
+              role = row.get("profile", {}).get("S", "operator" if legacy else "visitor")
+              return role if role in ("admin", "operator") else "visitor", False
+
+
+          def manage_users(event, subject, tenant):
+              if tenant != os.environ.get("CONFIG_TENANT", "aquaponia-utfpr") or user_role(subject, tenant)[0] != "admin":
+                  return response(403, {"error": "Apenas administradores podem gerenciar usuários."})
+              client = boto3.client("cognito-idp")
+              pool = os.environ["USER_POOL"]
+              if event["routeKey"] == "GET /users":
+                  cursor = (event.get("queryStringParameters") or {}).get("cursor")
+                  if cursor and (not isinstance(cursor, str) or len(cursor) > 4096):
+                      return response(400, {"error": "Página inválida."})
+                  page = client.list_users(UserPoolId=pool, Limit=20, **({"PaginationToken": cursor} if cursor else {}))
+                  users = []
+                  for account in page["Users"]:
+                      attrs = {a["Name"]: a["Value"] for a in account["Attributes"]}
+                      uid = attrs.get("sub")
+                      if not uid or get_row("USER#" + uid, "MEMBERSHIP").get("tenant", {}).get("S") != tenant:
+                          continue
+                      role, owner = user_role(uid, tenant)
+                      users.append({"id": uid, "email": attrs.get("email", account["Username"]), "role": role,
+                                    "locked": owner or uid == subject, "self": uid == subject,
+                                    "active": account["Enabled"] and account["UserStatus"] == "CONFIRMED"})
+                  return response(200, {"users": users, "cursor": page.get("PaginationToken")})
+              try:
+                  body = json.loads(event.get("body") or "")
+                  if not isinstance(body, dict) or set(body) != {"id", "role", "previous"}:
+                      raise ValueError()
+                  uid, new = body["id"], body["role"]
+                  if str(uuid.UUID(str(uid))) != uid or new not in ("visitor", "operator", "admin"):
+                      raise ValueError()
+              except (TypeError, ValueError):
+                  return response(400, {"error": "Conta ou perfil inválido."})
+              if uid == subject or get_row("USER#" + uid, "MEMBERSHIP").get("tenant", {}).get("S") != tenant:
+                  return response(403, {"error": "Esta conta não pode ser alterada."})
+              row = get_row("ROLES#" + tenant, uid)
+              current, owner = user_role(uid, tenant)
+              if owner:
+                  return response(403, {"error": "O administrador inicial é protegido."})
+              if current != body["previous"]:
+                  return response(409, {"error": "Perfil alterado em outra sessão. Reabra a lista."})
+              if new != "visitor":
+                  account = client.admin_get_user(UserPoolId=pool, Username=uid)
+                  if not account["Enabled"] or account["UserStatus"] != "CONFIRMED" or not any(
+                          a["Name"] == "sub" and a["Value"] == uid for a in account["UserAttributes"]):
+                      return response(403, {"error": "A conta precisa estar ativa e confirmada."})
+              try:
+                  db.put_item(TableName=TABLE, Item={"pk": {"S": "ROLES#" + tenant}, "sk": {"S": uid},
+                      "profile": {"S": new}, "changedBy": {"S": subject}, "revision": {"S": uuid.uuid4().hex}},
+                      **({"ConditionExpression": "revision = :old", "ExpressionAttributeValues": {":old": row["revision"]}}
+                         if row else {"ConditionExpression": "attribute_not_exists(pk)"}))
+              except db.exceptions.ConditionalCheckFailedException:
+                  return response(409, {"error": "Perfil alterado em outra sessão. Reabra a lista."})
+              return response(200, {"role": new})
+
+
+          def measurement_config(event, subject, tenant, route):
+              device = os.environ.get("CONFIG_DEVICE", "esp32-smartwater")
+              if tenant != os.environ.get("CONFIG_TENANT", "aquaponia-utfpr") or not SLUG.fullmatch(device):
+                  return response(404, {"error": "Configuração indisponível para este local."})
+              role, _ = user_role(subject, tenant)
+              can_edit = role in ("admin", "operator")
+              current = read_settings(db, TABLE, tenant, device)
+              if route == "POST /settings":
+                  if not can_edit:
+                      return response(403, {"error": "Sua conta não tem permissão para alterar os parâmetros de medição."})
+                  try:
+                      body = json.loads(event.get("body") or "")
+                      if not isinstance(body, dict) or set(body) != {"baseVersion", "settings"} or type(body["baseVersion"]) is not int:
+                          raise ValueError("Configuração inválida.")
+                      values = validate_settings(body["settings"])
+                  except (ValueError, TypeError) as error:
+                      return response(400, {"error": str(error)})
+                  if body["baseVersion"] != current["version"]:
+                      return response(409, {"error": "Os parâmetros foram alterados por outra sessão. Reabra a configuração para carregar a versão atual."})
+                  version = current["version"] + 1
+                  if version > 2147483647:
+                      return response(409, {"error": "Limite de versões atingido."})
+                  try:
+                      db.put_item(TableName=TABLE, Item={
+                          "pk": {"S": "CONFIG#" + tenant}, "sk": {"S": device},
+                          "version": {"N": str(version)}, "settings": {"S": json.dumps(values, allow_nan=False)},
+                          "updatedAt": {"N": str(int(time.time() * 1000))}, "updatedBy": {"S": subject},
+                      }, ConditionExpression="attribute_not_exists(#v) OR #v = :previous",
+                          ExpressionAttributeNames={"#v": "version"},
+                          ExpressionAttributeValues={":previous": {"N": str(current["version"])}})
+                  except db.exceptions.ConditionalCheckFailedException:
+                      return response(409, {"error": "Outra sessão salvou uma configuração. Reabra a janela e tente novamente."})
+                  current = {"version": version, "settings": values}
+                  try:
+                      endpoint = os.environ["CONFIG_ENDPOINT"]
+                      if urlsplit(endpoint).scheme != "https" or not urlsplit(endpoint).hostname:
+                          raise ValueError("Endpoint MQTT ausente")
+                      boto3.client("iot-data", endpoint_url=endpoint).publish(
+                          topic=f"smartwater/v2/{tenant}/{device}/config/set", qos=1, retain=False,
+                          payload=config_command(version, values))
+                  except (BotoCoreError, ClientError, KeyError, ValueError):
+                      # The durable configuration is picked up by the device's next sync request.
+                      pass
+              row = db.get_item(TableName=TABLE, Key={"pk": {"S": "CONFIG_STATE#" + tenant}, "sk": {"S": device}},
+                                ConsistentRead=True).get("Item", {})
+              reported = json.loads(row["reading"]["S"]) if row else None
+              synced = bool(current["version"] and reported and reported.get("version") == current["version"]
+                            and hardware_matches(current["settings"], reported.get("settings")))
+              return response(200, {**current, "role": role, "canEdit": can_edit, "device": device, "reported": reported,
+                                    "deviceSynced": synced})
 
           def led(event, subject, tenant, route):
               device = os.environ.get("LED_DEVICE", "")
@@ -256,8 +482,12 @@ Resources:
                   return response(403, {"error": "Conta sem local vinculado"})
 
               route = event.get("routeKey")
+              if route in ("GET /users", "POST /users"):
+                  return manage_users(event, subject, tenant)
               if route == "GET /me":
                   return response(200, {"tenant": tenant})
+              if route in ("GET /settings", "POST /settings"):
+                  return measurement_config(event, subject, tenant, route)
               if route in ("GET /led", "POST /led"):
                   return led(event, subject, tenant, route)
               if route not in ("GET /history", "GET /latest"):
@@ -309,19 +539,22 @@ Resources:
 
           db = boto3.client("dynamodb")
           TABLE = os.environ["TABLE"]
+          LEGACY_TOPIC = "smartwater/telemetry"
           TOPIC = re.compile(r"smartwater/v2/([a-z0-9][a-z0-9-]{0,62})/([a-z0-9][a-z0-9-]{0,62})/(telemetry|led/state)")
           FIELDS = ("turbidity", "air_temp", "water_temp", "humidity", "tds", "flow", "ph", "dissolved_oxygen")
 
 
           def handler(event, context):
-              topic = TOPIC.fullmatch(event.get("sourceTopic", ""))
+              source = event.get("sourceTopic", "")
+              topic = TOPIC.fullmatch(source)
+              legacy = source == LEGACY_TOPIC and event.get("sourceClient") == "esp32-smartwater"
               payload = event.get("payload")
               received = event.get("receivedAt")
-              if not topic or not isinstance(payload, dict) or type(received) is not int:
+              if not (topic or legacy) or not isinstance(payload, dict) or type(received) is not int:
                   return
               if not 10**12 <= received < 10**13:
                   return
-              tenant, device, channel = topic.groups()
+              tenant, device, channel = topic.groups() if topic else ("aquaponia-utfpr", "esp32-smartwater", "telemetry")
               principal = event.get("sourcePrincipal", "")
               if not re.fullmatch(r"[a-f0-9]{64}", principal):
                   return
@@ -347,7 +580,8 @@ Resources:
                   except db.exceptions.ConditionalCheckFailedException:
                       pass
                   return
-              if binding.get("topic", {}).get("S") != root + "/telemetry":
+              binding_field, binding_topic = ("ledTopic", root + "/led/state") if legacy else ("topic", root + "/telemetry")
+              if binding.get(binding_field, {}).get("S") != binding_topic:
                   return
               reading = {}
               for field in FIELDS:
@@ -603,6 +837,495 @@ Resources:
       FunctionName: !Ref Read
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/led'
+  SettingsReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /settings
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  SettingsWriteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /settings
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeSettings:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/settings'
+  UsersReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /users
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  UsersWriteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /users
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeUsers:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/users'
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: SynchronizeMeasurementSettings
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CERT#*', 'CONFIG#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CONFIG_STATE#*']}
+              - Effect: Allow
+                Action: 'iot:Publish'
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/*/*/config/set'
+  ConfigSync:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt ConfigRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          CONFIG_ENDPOINT: !Sub 'https://${LedEndpoint}'
+      Timeout: 10
+      Code:
+        ZipFile: |
+          """Accept authenticated device reports and answer configuration sync requests."""
+          import json
+          import os
+          import re
+
+          import boto3
+          """Shared configuration contract for the API, MQTT synchronization and alerts."""
+          import copy
+          import json
+          import math
+
+
+          DEFAULT_SETTINGS = {
+              "publish_interval_ms": 30000, "poll_interval_ms": 10000, "stale_after_ms": 3600000,
+              "od_warning": 5.0, "od_critical": 3.0,
+              "ph_warning_low": 6.5, "ph_warning_high": 8.5,
+              "ph_critical_low": 5.5, "ph_critical_high": 9.5,
+              "tds_warning": 500.0, "turbidity_warning": 15.0, "turbidity_critical": 30.0,
+              "ph_reference_1": 7.0, "ph_voltage_1_mv": 2211.2,
+              "ph_reference_2": 4.0, "ph_voltage_2_mv": 2353.0,
+              "od_reference_mv": 193.7, "od_reference_c": 23.94,
+          }
+          HARDWARE_FIELDS = ("publish_interval_ms", "ph_reference_1", "ph_voltage_1_mv",
+                             "ph_reference_2", "ph_voltage_2_mv", "od_reference_mv", "od_reference_c")
+
+
+          def validate_settings(values):
+              if not isinstance(values, dict) or set(values) != set(DEFAULT_SETTINGS):
+                  raise ValueError("Informe todos os parâmetros de medição, sem campos adicionais.")
+              if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+                  raise ValueError("Todos os parâmetros devem ser números finitos.")
+              for key, minimum, maximum in (("publish_interval_ms", 5000, 86400000),
+                                            ("poll_interval_ms", 1000, 3600000),
+                                            ("stale_after_ms", 1000, 604800000)):
+                  if int(values[key]) != values[key] or not minimum <= values[key] <= maximum:
+                      raise ValueError("Intervalo inválido: " + key)
+              if not 0 <= values["od_critical"] < values["od_warning"] <= 30:
+                  raise ValueError("OD: o limite crítico deve ser menor que o de atenção (0 a 30 mg/L).")
+              if not 0 <= values["ph_critical_low"] < values["ph_warning_low"] < values["ph_warning_high"] < values["ph_critical_high"] <= 14:
+                  raise ValueError("pH: ordene os limites crítico inferior, atenção inferior, atenção superior e crítico superior.")
+              if not 0 < values["tds_warning"] <= 100000:
+                  raise ValueError("TDS: informe um limite maior que zero, até 100.000 ppm.")
+              if not 0 <= values["turbidity_warning"] < values["turbidity_critical"] <= 10000:
+                  raise ValueError("Turbidez: o limite de atenção deve ser menor que o crítico.")
+              if not all(0 <= values[key] <= 14 for key in ("ph_reference_1", "ph_reference_2")) or abs(values["ph_reference_1"] - values["ph_reference_2"]) < .01:
+                  raise ValueError("Use duas referências distintas de pH, entre 0 e 14.")
+              if not all(0 <= values[key] <= 3300 for key in ("ph_voltage_1_mv", "ph_voltage_2_mv")) or abs(values["ph_voltage_1_mv"] - values["ph_voltage_2_mv"]) < 1:
+                  raise ValueError("As tensões de pH devem ficar entre 0 e 3.300 mV e diferir em pelo menos 1 mV.")
+              if not 0 < values["od_reference_mv"] <= 3300 or not 0 <= values["od_reference_c"] <= 40:
+                  raise ValueError("OD: use uma tensão entre 0 e 3.300 mV e temperatura entre 0 e 40 °C.")
+              return dict(values)
+
+
+          def read_settings(db, table, tenant, device):
+              row = db.get_item(TableName=table, Key={"pk": {"S": "CONFIG#" + tenant}, "sk": {"S": device}},
+                                ConsistentRead=True).get("Item")
+              if not row:
+                  return {"version": 0, "settings": copy.deepcopy(DEFAULT_SETTINGS)}
+              return {"version": int(row["version"]["N"]), "settings": validate_settings(json.loads(row["settings"]["S"]))}
+
+
+          def hardware_settings(settings):
+              return {key: settings[key] for key in HARDWARE_FIELDS}
+
+
+          def hardware_matches(desired, reported):
+              if not isinstance(reported, dict) or set(reported) != set(HARDWARE_FIELDS):
+                  return False
+              return all(type(reported[key]) in (int, float) and math.isfinite(reported[key])
+                         and math.isclose(desired[key], reported[key], rel_tol=1e-6, abs_tol=.001)
+                         for key in HARDWARE_FIELDS)
+
+
+          def config_command(version, settings):
+              # Small, versioned wire format, parsed atomically by the ESP32 without a new library.
+              return ("SW1," + str(version) + "," + ",".join(format(settings[key], ".9g") for key in HARDWARE_FIELDS)).encode("ascii")
+
+
+          def sensor_level(key, value, settings):
+              if type(value) not in (int, float) or not math.isfinite(value):
+                  return None
+              if key == "dissolved_oxygen":
+                  return "danger" if value < settings["od_critical"] else "warn" if value < settings["od_warning"] else "good"
+              if key == "ph":
+                  return "danger" if value < settings["ph_critical_low"] or value > settings["ph_critical_high"] else "warn" if value < settings["ph_warning_low"] or value > settings["ph_warning_high"] else "good"
+              if key == "tds":
+                  return "warn" if value >= settings["tds_warning"] else "good"
+              if key == "turbidity":
+                  return "danger" if value >= settings["turbidity_critical"] else "warn" if value >= settings["turbidity_warning"] else "good"
+              return None
+
+          db = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE"]
+          CONFIG_TOPIC = re.compile(r"smartwater/v2/([a-z0-9][a-z0-9-]{0,62})/([a-z0-9][a-z0-9-]{0,62})/config/(get|state)")
+
+
+          def handler(event, context):
+              match = CONFIG_TOPIC.fullmatch(event.get("sourceTopic", ""))
+              principal = event.get("sourcePrincipal", "")
+              payload = event.get("payload")
+              received = event.get("receivedAt")
+              if not match or not re.fullmatch(r"[a-f0-9]{64}", principal) or not isinstance(payload, dict):
+                  return
+              if type(received) is not int or not 10**12 <= received < 10**13:
+                  return
+              tenant, device, channel = match.groups()
+              root = f"smartwater/v2/{tenant}/{device}/config"
+              binding = db.get_item(TableName=TABLE, Key={"pk": {"S": "CERT#" + principal}, "sk": {"S": "DEVICE"}},
+                                    ConsistentRead=True).get("Item", {})
+              if binding.get("configTopic", {}).get("S") != root:
+                  return
+              version = payload.get("version")
+              if type(version) is not int or not 0 <= version <= 2147483647:
+                  return
+              if channel == "get":
+                  desired = read_settings(db, TABLE, tenant, device)
+                  if desired["version"] and desired["version"] != version:
+                      boto3.client("iot-data", endpoint_url=os.environ["CONFIG_ENDPOINT"]).publish(
+                          topic=root + "/set", qos=1, retain=False,
+                          payload=config_command(desired["version"], desired["settings"]))
+                  return
+              settings = payload.get("settings")
+              # Match the full hardware key set and apply the same bounds as the HTTP API.
+              if not hardware_matches(settings or {}, settings):
+                  return
+              try:
+                  validate_settings({**DEFAULT_SETTINGS, **settings})
+              except (ValueError, TypeError):
+                  return
+              report = json.dumps({"version": version, "settings": settings, "receivedAt": received}, allow_nan=False)
+              try:
+                  db.put_item(TableName=TABLE, Item={
+                      "pk": {"S": "CONFIG_STATE#" + tenant}, "sk": {"S": device},
+                      "reading": {"S": report}, "receivedAt": {"N": str(received)},
+                  }, ConditionExpression="attribute_not_exists(receivedAt) OR receivedAt <= :now",
+                      ExpressionAttributeValues={":now": {"N": str(received)}})
+              except db.exceptions.ConditionalCheckFailedException:
+                  pass
+  ConfigRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/+/+/config/+'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt ConfigSync.Arn}
+  InvokeConfig:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ConfigSync
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt ConfigRule.Arn
+  AlertsRole:
+    Type: AWS::IAM::Role
+    Condition: TelegramEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: SendConfiguredAlerts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CERT#*', 'CONFIG#*', 'ALERT#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ALERT#*']}
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: !Ref TelegramSecretArn
+  Alerts:
+    Type: AWS::Lambda::Function
+    Condition: TelegramEnabled
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt AlertsRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          CONFIG_TENANT: aquaponia-utfpr
+          CONFIG_DEVICE: esp32-smartwater
+          TELEGRAM_SECRET_ARN: !Ref TelegramSecretArn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          """Telegram alerts using the same saved settings as the dashboard.
+
+          Wire this handler only after reviewing/replacing the alert rule already in use.
+          The secret contains {"botToken": "...", "chatId": "..."}; never log its contents.
+          """
+          import json
+          import os
+          import re
+          import urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          import boto3
+          """Shared configuration contract for the API, MQTT synchronization and alerts."""
+          import copy
+          import json
+          import math
+
+
+          DEFAULT_SETTINGS = {
+              "publish_interval_ms": 30000, "poll_interval_ms": 10000, "stale_after_ms": 3600000,
+              "od_warning": 5.0, "od_critical": 3.0,
+              "ph_warning_low": 6.5, "ph_warning_high": 8.5,
+              "ph_critical_low": 5.5, "ph_critical_high": 9.5,
+              "tds_warning": 500.0, "turbidity_warning": 15.0, "turbidity_critical": 30.0,
+              "ph_reference_1": 7.0, "ph_voltage_1_mv": 2211.2,
+              "ph_reference_2": 4.0, "ph_voltage_2_mv": 2353.0,
+              "od_reference_mv": 193.7, "od_reference_c": 23.94,
+          }
+          HARDWARE_FIELDS = ("publish_interval_ms", "ph_reference_1", "ph_voltage_1_mv",
+                             "ph_reference_2", "ph_voltage_2_mv", "od_reference_mv", "od_reference_c")
+
+
+          def validate_settings(values):
+              if not isinstance(values, dict) or set(values) != set(DEFAULT_SETTINGS):
+                  raise ValueError("Informe todos os parâmetros de medição, sem campos adicionais.")
+              if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+                  raise ValueError("Todos os parâmetros devem ser números finitos.")
+              for key, minimum, maximum in (("publish_interval_ms", 5000, 86400000),
+                                            ("poll_interval_ms", 1000, 3600000),
+                                            ("stale_after_ms", 1000, 604800000)):
+                  if int(values[key]) != values[key] or not minimum <= values[key] <= maximum:
+                      raise ValueError("Intervalo inválido: " + key)
+              if not 0 <= values["od_critical"] < values["od_warning"] <= 30:
+                  raise ValueError("OD: o limite crítico deve ser menor que o de atenção (0 a 30 mg/L).")
+              if not 0 <= values["ph_critical_low"] < values["ph_warning_low"] < values["ph_warning_high"] < values["ph_critical_high"] <= 14:
+                  raise ValueError("pH: ordene os limites crítico inferior, atenção inferior, atenção superior e crítico superior.")
+              if not 0 < values["tds_warning"] <= 100000:
+                  raise ValueError("TDS: informe um limite maior que zero, até 100.000 ppm.")
+              if not 0 <= values["turbidity_warning"] < values["turbidity_critical"] <= 10000:
+                  raise ValueError("Turbidez: o limite de atenção deve ser menor que o crítico.")
+              if not all(0 <= values[key] <= 14 for key in ("ph_reference_1", "ph_reference_2")) or abs(values["ph_reference_1"] - values["ph_reference_2"]) < .01:
+                  raise ValueError("Use duas referências distintas de pH, entre 0 e 14.")
+              if not all(0 <= values[key] <= 3300 for key in ("ph_voltage_1_mv", "ph_voltage_2_mv")) or abs(values["ph_voltage_1_mv"] - values["ph_voltage_2_mv"]) < 1:
+                  raise ValueError("As tensões de pH devem ficar entre 0 e 3.300 mV e diferir em pelo menos 1 mV.")
+              if not 0 < values["od_reference_mv"] <= 3300 or not 0 <= values["od_reference_c"] <= 40:
+                  raise ValueError("OD: use uma tensão entre 0 e 3.300 mV e temperatura entre 0 e 40 °C.")
+              return dict(values)
+
+
+          def read_settings(db, table, tenant, device):
+              row = db.get_item(TableName=table, Key={"pk": {"S": "CONFIG#" + tenant}, "sk": {"S": device}},
+                                ConsistentRead=True).get("Item")
+              if not row:
+                  return {"version": 0, "settings": copy.deepcopy(DEFAULT_SETTINGS)}
+              return {"version": int(row["version"]["N"]), "settings": validate_settings(json.loads(row["settings"]["S"]))}
+
+
+          def hardware_settings(settings):
+              return {key: settings[key] for key in HARDWARE_FIELDS}
+
+
+          def hardware_matches(desired, reported):
+              if not isinstance(reported, dict) or set(reported) != set(HARDWARE_FIELDS):
+                  return False
+              return all(type(reported[key]) in (int, float) and math.isfinite(reported[key])
+                         and math.isclose(desired[key], reported[key], rel_tol=1e-6, abs_tol=.001)
+                         for key in HARDWARE_FIELDS)
+
+
+          def config_command(version, settings):
+              # Small, versioned wire format, parsed atomically by the ESP32 without a new library.
+              return ("SW1," + str(version) + "," + ",".join(format(settings[key], ".9g") for key in HARDWARE_FIELDS)).encode("ascii")
+
+
+          def sensor_level(key, value, settings):
+              if type(value) not in (int, float) or not math.isfinite(value):
+                  return None
+              if key == "dissolved_oxygen":
+                  return "danger" if value < settings["od_critical"] else "warn" if value < settings["od_warning"] else "good"
+              if key == "ph":
+                  return "danger" if value < settings["ph_critical_low"] or value > settings["ph_critical_high"] else "warn" if value < settings["ph_warning_low"] or value > settings["ph_warning_high"] else "good"
+              if key == "tds":
+                  return "warn" if value >= settings["tds_warning"] else "good"
+              if key == "turbidity":
+                  return "danger" if value >= settings["turbidity_critical"] else "warn" if value >= settings["turbidity_warning"] else "good"
+              return None
+
+          db = boto3.client("dynamodb")
+          TABLE = os.environ["TABLE"]
+          ALERT_SENSORS = {
+              "dissolved_oxygen": ("Oxigênio dissolvido", "mg/L"), "ph": ("pH", ""),
+              "tds": ("TDS", "ppm"), "turbidity": ("Turbidez", "NTU"),
+          }
+
+
+          def send_telegram(text):
+              secret = boto3.client("secretsmanager").get_secret_value(SecretId=os.environ["TELEGRAM_SECRET_ARN"])
+              credentials = json.loads(secret["SecretString"])
+              request = urllib.request.Request(
+                  "https://api.telegram.org/bot" + credentials["botToken"] + "/sendMessage",
+                  data=json.dumps({"chat_id": credentials["chatId"], "text": text}).encode(),
+                  headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(request, timeout=5) as result:
+                  if not json.load(result).get("ok"):
+                      raise RuntimeError("Telegram não confirmou a mensagem.")
+
+
+          def handler(event, context):
+              tenant = os.environ.get("CONFIG_TENANT", "aquaponia-utfpr")
+              device = os.environ.get("CONFIG_DEVICE", "esp32-smartwater")
+              root = f"smartwater/v2/{tenant}/{device}"
+              topic = event.get("sourceTopic")
+              principal = event.get("sourcePrincipal", "")
+              received = event.get("receivedAt")
+              payload = event.get("payload")
+              if topic not in (root + "/telemetry", "smartwater/telemetry") or not re.fullmatch(r"[a-f0-9]{64}", principal):
+                  return
+              if not isinstance(payload, dict) or type(received) is not int or not 10**12 <= received < 10**13:
+                  return
+              binding = db.get_item(TableName=TABLE, Key={"pk": {"S": "CERT#" + principal}, "sk": {"S": "DEVICE"}},
+                                    ConsistentRead=True).get("Item", {})
+              if binding.get("configTopic", {}).get("S") != root + "/config":
+                  return
+              settings = read_settings(db, TABLE, tenant, device)["settings"]
+              for sensor, (name, unit) in ALERT_SENSORS.items():
+                  level = sensor_level(sensor, payload.get(sensor), settings)
+                  if level is None:
+                      continue  # No reading cannot resolve an existing alert.
+                  key = {"pk": {"S": f"ALERT#{tenant}#{device}"}, "sk": {"S": sensor}}
+                  previous = db.get_item(TableName=TABLE, Key=key, ConsistentRead=True).get("Item", {})
+                  previous_time = int(previous.get("receivedAt", {}).get("N", "0"))
+                  if received <= previous_time:
+                      continue
+                  last_sent = int(previous.get("lastSent", {}).get("N", "0"))
+                  last_level = previous.get("notifiedLevel", {}).get("S", "good")
+                  notify = ((level != "good" and (level != last_level or received - last_sent >= 1800000))
+                            or (level == "good" and last_level != "good"))
+                  if notify:
+                      label = {"danger": "CRÍTICO", "warn": "ATENÇÃO", "good": "NORMALIZADO"}[level]
+                      stamp = datetime.fromtimestamp(received / 1000, ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
+                      send_telegram(f"SmartWater — {label}\n{name}: {payload[sensor]:g} {unit}\nDispositivo: {device}\n{stamp} (Brasília)")
+                      last_sent = received
+                      last_level = level
+                  try:
+                      db.put_item(TableName=TABLE, Item={**key, "receivedAt": {"N": str(received)},
+                          "lastSent": {"N": str(last_sent)}, "notifiedLevel": {"S": last_level}},
+                          ConditionExpression="attribute_not_exists(receivedAt) OR receivedAt < :now",
+                          ExpressionAttributeValues={":now": {"N": str(received)}})
+                  except db.exceptions.ConditionalCheckFailedException:
+                      pass
+  AlertsRule:
+    Type: AWS::IoT::TopicRule
+    Condition: TelegramEnabled
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/aquaponia-utfpr/esp32-smartwater/telemetry'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Alerts.Arn}
+  LegacyAlertsRule:
+    Type: AWS::IoT::TopicRule
+    Condition: TelegramEnabled
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/telemetry'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Alerts.Arn}
+  InvokeAlerts:
+    Type: AWS::Lambda::Permission
+    Condition: TelegramEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Alerts
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt AlertsRule.Arn
+  InvokeLegacyAlerts:
+    Type: AWS::Lambda::Permission
+    Condition: TelegramEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Alerts
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt LegacyAlertsRule.Arn
   IoTRule:
     Type: AWS::IoT::TopicRule
     Properties:
@@ -639,6 +1362,25 @@ Resources:
       Principal: iot.amazonaws.com
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !GetAtt LedRule.Arn
+  LegacyAquaponiaRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal,
+          clientid() AS sourceClient, timestamp() AS receivedAt
+          FROM 'smartwater/telemetry' WHERE clientid() = 'esp32-smartwater'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Ingest.Arn}
+  InvokeLegacyAquaponia:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt LegacyAquaponiaRule.Arn
 Outputs:
   DashboardUrl: {Value: !Sub 'https://${Site.DomainName}/'}
   SiteBucket: {Value: !Ref SiteBucket}

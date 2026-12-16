@@ -6,6 +6,7 @@
 #include "TimeService.h"
 #include "AwsIot.h"
 #include "AwsCerts.h"
+#include "MeasurementConfig.h"
 #include <Wire.h>
 #include "RTClib.h"
 
@@ -18,6 +19,7 @@
 SensorsDriver sensors;
 SDDriver sd;
 RTC_DS3231 rtc;
+MeasurementConfig measurementConfig;
 
 // ===== CONFIG =====
 #define MAX_CHART_POINTS 50
@@ -26,7 +28,7 @@ RTC_DS3231 rtc;
 // Ao ligar sem rede salva (ou se a rede salva nao responder), o ESP cria o AP
 // abaixo. Conecte nele pelo celular/PC e escolha a rede em http://192.168.4.1
 #define WIFI_AP_NAME      "SmartWater-Config"
-#define WIFI_AP_PASSWORD  "smartwater"      // minimo 8 caracteres (nullptr = AP aberto)
+#include "WiFiPortal.h"
 #define WIFI_PORTAL_TIMEOUT_S 180           // portal fecha e o ESP reinicia apos esse tempo
 #define WIFI_LOST_RESTART_MS  300000UL      // 5 min sem WiFi -> reinicia (reabre o portal se a rede mudou)
 
@@ -43,6 +45,7 @@ WiFiDriver wifi;
 
 #define AWS_TOPIC "smartwater/telemetry"
 #define AWS_LED_ROOT "smartwater/v2/aquaponia-utfpr/esp32-smartwater/led"
+#define AWS_CONFIG_ROOT "smartwater/v2/aquaponia-utfpr/esp32-smartwater/config"
 
 AwsIot awsIot(
     AWS_ENDPOINT,
@@ -165,6 +168,8 @@ void setup() {
   analogSetAttenuation(ADC_11db);
   analogReadResolution(12);
 
+  if (!measurementConfig.begin()) Serial.println("Falha ao abrir NVS de configuracao; alteracoes remotas nao serao confirmadas.");
+  sensors.configureCalibration(measurementConfig.values());
   sensors.begin();
 
   // WiFi: usa a rede salva ou abre o portal AP para configurar
@@ -176,6 +181,7 @@ void setup() {
 
   awsIot.setCertificates(AWS_ROOT_CA, AWS_DEVICE_CERT, AWS_PRIVATE_KEY);
   awsIot.configureLed(PIN_LED_V, AWS_LED_ROOT "/set", AWS_LED_ROOT "/state");
+  awsIot.configureMeasurements(measurementConfig, AWS_CONFIG_ROOT "/set", AWS_CONFIG_ROOT "/get", AWS_CONFIG_ROOT "/state");
 
   if (awsIot.begin()) {
 
@@ -199,8 +205,8 @@ void setup() {
 }
 
 // ===== LOOP =====
-const unsigned long PUBLISH_INTERVAL_MS = 30000;
 unsigned long lastPublish = 0;
+unsigned long activePublishInterval = 0;
 
 void loop() {
 
@@ -230,14 +236,20 @@ void loop() {
   awsIot.loop();
 
   unsigned long nowMs = millis();
-  if (nowMs - lastPublish < PUBLISH_INTERVAL_MS) {
+  const unsigned long interval = measurementConfig.values().publish_interval_ms;
+  if (activePublishInterval != interval) {
+    // A changed interval starts a fresh cycle; MQTT and the OD filter keep running.
+    if (activePublishInterval != 0) lastPublish = nowMs;
+    activePublishInterval = interval;
+  }
+  if (nowMs - lastPublish < interval) {
     return; // ainda não é hora de ler/publicar os sensores
   }
   lastPublish = nowMs;
   
   float hum = sensors.getAirHumidity();
   float airTemp = sensors.getAirTemperature();
-  float turb = 0; //sensors.getTurbidity();
+  float turb = NAN; // Sonda desativada: indisponivel, sem falsa normalizacao.
   float waterTemp = sensors.getWaterTemperature();
   float tds = sensors.getTDS();
   float flow = sensors.getFlow();

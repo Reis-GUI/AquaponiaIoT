@@ -8,6 +8,12 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '(^$|[a-z0-9-]+-ats\.iot\.sa-east-1\.amazonaws\.com)'
+  TelegramSecretArn:
+    Type: String
+    Default: ''
+    Description: Optional secret ARN containing botToken and chatId. Enable only after reviewing existing alert rules.
+Conditions:
+  TelegramEnabled: !Not [!Equals [!Ref TelegramSecretArn, '']]
 Resources:
   Table:
     Type: AWS::DynamoDB::Table
@@ -148,6 +154,17 @@ Resources:
               - Effect: Allow
                 Action: 'iot:Publish'
                 Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/aquaponia-utfpr/esp32-smartwater/led/set'
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringEquals': {'dynamodb:LeadingKeys': ['CONFIG#aquaponia-utfpr', 'ROLES#aquaponia-utfpr']}
+              - Effect: Allow
+                Action: 'iot:Publish'
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/aquaponia-utfpr/esp32-smartwater/config/set'
+              - Effect: Allow
+                Action: ['cognito-idp:ListUsers', 'cognito-idp:AdminGetUser']
+                Resource: !GetAtt Users.Arn
   IngestRole:
     Type: AWS::IAM::Role
     Properties:
@@ -183,6 +200,10 @@ Resources:
           LED_TENANT: aquaponia-utfpr
           LED_DEVICE: esp32-smartwater
           LED_ENDPOINT: !Sub 'https://${LedEndpoint}'
+          USER_POOL: !Ref Users
+          CONFIG_TENANT: aquaponia-utfpr
+          CONFIG_DEVICE: esp32-smartwater
+          CONFIG_ENDPOINT: !Sub 'https://${LedEndpoint}'
       Timeout: 10
       Code:
         ZipFile: |
@@ -322,6 +343,198 @@ Resources:
       FunctionName: !Ref Read
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/led'
+  SettingsReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /settings
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  SettingsWriteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /settings
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeSettings:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/settings'
+  UsersReadRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: GET /users
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  UsersWriteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Http
+      RouteKey: POST /users
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      AuthorizationScopes: [openid]
+      Target: !Sub 'integrations/${Integration}'
+  InvokeUsers:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Read
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}/$default/POST/users'
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: SynchronizeMeasurementSettings
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CERT#*', 'CONFIG#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CONFIG_STATE#*']}
+              - Effect: Allow
+                Action: 'iot:Publish'
+                Resource: !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:topic/smartwater/v2/*/*/config/set'
+  ConfigSync:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt ConfigRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          CONFIG_ENDPOINT: !Sub 'https://${LedEndpoint}'
+      Timeout: 10
+      Code:
+        ZipFile: |
+          __CONFIG_SYNC_CODE__
+  ConfigRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/+/+/config/+'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt ConfigSync.Arn}
+  InvokeConfig:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ConfigSync
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt ConfigRule.Arn
+  AlertsRole:
+    Type: AWS::IAM::Role
+    Condition: TelegramEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: SendConfiguredAlerts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['CERT#*', 'CONFIG#*', 'ALERT#*']}
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['ALERT#*']}
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: !Ref TelegramSecretArn
+  Alerts:
+    Type: AWS::Lambda::Function
+    Condition: TelegramEnabled
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt AlertsRole.Arn
+      Environment:
+        Variables:
+          TABLE: !Ref Table
+          CONFIG_TENANT: aquaponia-utfpr
+          CONFIG_DEVICE: esp32-smartwater
+          TELEGRAM_SECRET_ARN: !Ref TelegramSecretArn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          __ALERTS_CODE__
+  AlertsRule:
+    Type: AWS::IoT::TopicRule
+    Condition: TelegramEnabled
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/v2/aquaponia-utfpr/esp32-smartwater/telemetry'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Alerts.Arn}
+  LegacyAlertsRule:
+    Type: AWS::IoT::TopicRule
+    Condition: TelegramEnabled
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal, timestamp() AS receivedAt
+          FROM 'smartwater/telemetry'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Alerts.Arn}
+  InvokeAlerts:
+    Type: AWS::Lambda::Permission
+    Condition: TelegramEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Alerts
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt AlertsRule.Arn
+  InvokeLegacyAlerts:
+    Type: AWS::Lambda::Permission
+    Condition: TelegramEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Alerts
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt LegacyAlertsRule.Arn
   IoTRule:
     Type: AWS::IoT::TopicRule
     Properties:
@@ -358,6 +571,25 @@ Resources:
       Principal: iot.amazonaws.com
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !GetAtt LedRule.Arn
+  LegacyAquaponiaRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT * AS payload, topic() AS sourceTopic, principal() AS sourcePrincipal,
+          clientid() AS sourceClient, timestamp() AS receivedAt
+          FROM 'smartwater/telemetry' WHERE clientid() = 'esp32-smartwater'
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt Ingest.Arn}
+  InvokeLegacyAquaponia:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Ingest
+      Principal: iot.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt LegacyAquaponiaRule.Arn
 Outputs:
   DashboardUrl: {Value: !Sub 'https://${Site.DomainName}/'}
   SiteBucket: {Value: !Ref SiteBucket}

@@ -128,8 +128,11 @@ async function apiFetch(path, options = {}) {
     signal: AbortSignal.timeout(15000)
   });
   if (result.status === 401) showSession('Sessão expirada. Entre novamente.');
-  if (result.status === 403) showSession('A conta precisa estar vinculada a um local. Fale com o administrador.');
-  if (!result.ok) throw Object.assign(new Error('HTTP ' + result.status), {status: result.status});
+  if (result.status === 403 && !path.startsWith('/settings') && !path.startsWith('/users')) showSession('A conta precisa estar vinculada a um local. Fale com o administrador.');
+  if (!result.ok) {
+    const detail = await result.json().catch(() => ({}));
+    throw Object.assign(new Error(detail.error || 'HTTP ' + result.status), {status: result.status});
+  }
   return result.json();
 }
 
@@ -162,6 +165,7 @@ async function openSession() {
     sessionPanel.hidden = true;
     dashboard.hidden = false;
     logoutButton.hidden = false;
+    await measurement.load();
     void refreshLed();
     await updateTelemetry();
   } catch (error) {

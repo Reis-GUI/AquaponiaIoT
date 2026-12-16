@@ -1,0 +1,53 @@
+# Credenciais locais e chaves privadas
+/SmartWater_v5/include/AwsDeviceCredentials.h
+/SmartWater_v5/include/WiFiPortal.h
+/SmartWater_v5/include/README
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+.aws/
+
+# Dependências, compilação e editores
+.pio/
+.vscode/
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+*.bin
+*.elf
+
+# Arquivos de configuração locais, segredos e pacotes
+*.pem.key
+*.der
+*.p8
+*.jks
+*.keystore
+*.secret
+*.secrets.json
+**/credentials.json
+**/secrets.json
+**/AwsDeviceCredentials.h
+**/WiFiPortal.h
+.netlify/
+.aws-sam/
+
+# Resultados de testes, builds e arquivos de publicação
+/output/
+/outputs/
+*.zip
+*.log
+.pytest_cache/
+.coverage
+coverage/
+test-results/
+playwright-report/
+.DS_Store
+Thumbs.db
+
+# Material acadêmico separado da aplicação
+/relatorio/

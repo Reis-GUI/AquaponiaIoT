@@ -1,0 +1,5 @@
+#pragma once
+// Defina uma senha local de 8 a 63 caracteres para o portal SmartWater-Config.
+#define WIFI_AP_PASSWORD ""
+static_assert(sizeof(WIFI_AP_PASSWORD) >= 9 && sizeof(WIFI_AP_PASSWORD) <= 64,
+              "Defina a senha do portal em include/WiFiPortal.h");

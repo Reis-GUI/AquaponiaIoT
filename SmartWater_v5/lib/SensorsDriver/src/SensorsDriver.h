@@ -5,12 +5,14 @@
 #include <DHT_U.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include "MeasurementValues.h"
 
 class SensorsDriver {
 public:
     SensorsDriver();
 
     void begin();
+    void configureCalibration(const MeasurementValues& values) { calibration = &values; }
 
     float getAirTemperature();
     float getAirHumidity();
@@ -23,12 +25,12 @@ public:
     float getDissolvedOxygen(float waterTempC);   // mg/L, usa a temperatura ja lida (evita nova leitura)
     void  updateDissolvedOxygenFilter();          // chamar com frequencia no loop() (nao bloqueia)
 
-    // Leituras cruas (sem calibração aplicada) e setter usados
-    // pela rotina de calibração de pH via Serial.
+    // Leituras cruas para afericao das referencias de calibracao.
     float getPhRawVoltage();
     float getDoRawVoltageMv();   // tensao instantanea do sensor de OD (mV), sem filtro
 
 private:
+    const MeasurementValues* calibration = nullptr;
     DHT_Unified dht;
     OneWire oneWire;
     DallasTemperature ds18;

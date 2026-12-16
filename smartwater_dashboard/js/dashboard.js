@@ -1,9 +1,9 @@
 const sensors = [
-  {key: 'dissolved_oxygen', name: 'Oxigênio dissolvido', unit: 'mg/L', decimals: 1, alert: v => v < 3 ? 'danger' : v < 5 ? 'warn' : 'good'},
+  {key: 'dissolved_oxygen', name: 'Oxigênio dissolvido', unit: 'mg/L', decimals: 1},
   {key: 'water_temp', name: 'Temperatura da água', unit: '°C', decimals: 1},
-  {key: 'ph', name: 'pH', unit: '', decimals: 2, alert: v => v < 5.5 || v > 9.5 ? 'danger' : v < 6.5 || v > 8.5 ? 'warn' : 'good'},
-  {key: 'turbidity', name: 'Turbidez', unit: 'NTU', decimals: 1, alert: v => v >= 30 ? 'danger' : v >= 15 ? 'warn' : 'good'},
-  {key: 'tds', name: 'TDS', unit: 'ppm', decimals: 0, alert: v => v >= 500 ? 'warn' : 'good'},
+  {key: 'ph', name: 'pH', unit: '', decimals: 2},
+  {key: 'turbidity', name: 'Turbidez', unit: 'NTU', decimals: 1},
+  {key: 'tds', name: 'TDS', unit: 'ppm', decimals: 0},
   {key: 'flow', name: 'Fluxo', unit: 'L/min', decimals: 2},
   {key: 'air_temp', name: 'Temperatura do ar', unit: '°C', decimals: 1},
   {key: 'humidity', name: 'Umidade', unit: '%', decimals: 0}
@@ -11,23 +11,25 @@ const sensors = [
 const byId = id => document.getElementById(id);
 const timeZone = 'America/Sao_Paulo';
 const day = 86400000;
-const staleAfter = 3600000;
 const dateFormat = new Intl.DateTimeFormat('pt-BR', {dateStyle: 'short', timeStyle: 'short', timeZone});
 const cards = new Map();
 const range = byId('historyPeriod');
-let chosen = sensors[0];
-let chart;
+const comparisons = [];
+let nextComparisonId = 0;
 let recent = [];
 let timeline = [];
 let timeLoaded = false;
 let requestVersion = 0;
 let historyError = '';
+let telemetryTimer;
+let telemetryBusy = false;
 
-for (const sensor of sensors) {
+for (const [index, sensor] of sensors.entries()) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'metric';
-  button.setAttribute('aria-pressed', String(sensor === chosen));
+  button.setAttribute('aria-pressed', 'false');
+  button.style.setProperty('--sensor-color', `var(--sensor-${index + 1})`);
   const name = document.createElement('span');
   name.className = 'name';
   name.textContent = sensor.name;
@@ -40,13 +42,50 @@ for (const sensor of sensors) {
   status.className = 'pill';
   status.textContent = 'Sem leitura';
   button.append(name, amount, status);
-  button.addEventListener('click', () => {
-    chosen = sensor;
-    for (const [key, card] of cards) card.button.setAttribute('aria-pressed', String(key === sensor.key));
-    renderHistory();
-  });
+  button.addEventListener('click', () => toggleSensor(sensor));
   cards.set(sensor.key, {button, value, status});
   byId('sensors').append(button);
+}
+
+function toggleSensor(sensor) {
+  const existing = comparisons.find(panel => panel.sensors.includes(sensor));
+  if (existing) {
+    existing.sensors = existing.sensors.filter(item => item !== sensor);
+    if (!existing.sensors.length) {
+      existing.chart?.destroy();
+      existing.element.remove();
+      comparisons.splice(comparisons.indexOf(existing), 1);
+    }
+  } else {
+    let panel = comparisons.find(item => item.sensors.length < 2);
+    if (!panel) {
+      panel = createComparison();
+      comparisons.push(panel);
+    }
+    panel.sensors.push(sensor);
+  }
+  cards.get(sensor.key).button.setAttribute('aria-pressed', String(!existing));
+  renderHistory();
+}
+
+function createComparison() {
+  const id = ++nextComparisonId;
+  const element = document.createElement('section');
+  element.className = 'comparison-panel';
+  element.setAttribute('aria-labelledby', `comparison-title-${id}`);
+  const title = document.createElement('h3');
+  title.id = `comparison-title-${id}`;
+  const status = document.createElement('p');
+  status.className = 'history-status';
+  status.setAttribute('role', 'status');
+  const area = document.createElement('div');
+  area.className = 'chart-area';
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('role', 'img');
+  area.append(canvas);
+  element.append(title, status, area);
+  byId('historyPanels').append(element);
+  return {element, title, status, area, canvas, sensors: [], chart: null};
 }
 
 const themeButton = byId('themeBtn');
@@ -60,7 +99,7 @@ themeButton.addEventListener('click', () => {
   const dark = document.documentElement.dataset.theme !== 'dark';
   setTheme(dark);
   try { localStorage.setItem('sw-theme', dark ? 'dark' : 'light'); } catch {}
-  if (chart) renderHistory();
+  renderHistory();
 });
 
 function pill(element, label, color = '') {
@@ -81,14 +120,14 @@ function renderSummary() {
     pill(byId('telemetryStatus'), 'Aguardando leituras');
   } else {
     stamp.textContent = dateFormat.format(latest.time);
-    const stale = Date.now() - latest.time > staleAfter;
+    const stale = Date.now() - latest.time > measurement.staleAfter();
     pill(byId('telemetryStatus'), stale ? 'Telemetria desatualizada' : 'Leitura recente', stale ? 'warn' : 'good');
   }
   for (const sensor of sensors) {
     const card = cards.get(sensor.key);
     const reading = latest?.[sensor.key];
     const present = Number.isFinite(reading);
-    const level = present ? sensor.alert?.(reading) || '' : '';
+    const level = present ? measurement.level(sensor.key, reading) : '';
     card.value.nodeValue = present ? reading.toLocaleString('pt-BR', {minimumFractionDigits: sensor.decimals, maximumFractionDigits: sensor.decimals}) : '—';
     const label = present ? ({danger: 'Crítico', warn: 'Atenção', good: 'Faixa esperada'}[level] || 'Medição registrada') : 'Sem leitura';
     pill(card.status, label, level);
@@ -96,41 +135,87 @@ function renderSummary() {
 }
 
 function renderHistory() {
-  const label = [chosen.name, chosen.unit].filter(Boolean).join(' · ');
-  byId('chartLabel').textContent = label;
-  const points = timeline.filter(item => Number.isFinite(item[chosen.key]))
-    .map(item => ({x: item.time, y: item[chosen.key]})).reverse();
-  const status = byId('historyStatus');
-  status.textContent = historyError || (!timeLoaded ? 'Carregando histórico…' : !points.length ? 'Sem leituras desse sensor no período.' : '');
-  const area = byId('chartArea');
-  area.hidden = !points.length || !timeLoaded || !!historyError;
-  if (area.hidden) return;
-  if (typeof Chart !== 'function') {
-    status.textContent = 'O gráfico está indisponível. Os dados podem ser baixados em CSV.';
-    area.hidden = true;
-    return;
-  }
+  byId('historyEmpty').hidden = comparisons.length > 0;
+  if (!comparisons.length) return;
   const style = getComputedStyle(document.documentElement);
   const color = token => style.getPropertyValue(token).trim();
-  if (!chart) chart = new Chart(byId('historyChart'), {
-    type: 'line',
-    data: {datasets: [{data: [], borderWidth: 2, fill: true, tension: .15, spanGaps: false}]},
-    options: {
-      responsive: true, maintainAspectRatio: false, animation: false, parsing: false,
-      plugins: {legend: {display: false}, tooltip: {callbacks: {title: items => dateFormat.format(items[0].parsed.x)}}},
-      scales: {x: {type: 'linear', ticks: {maxTicksLimit: 5, callback: value => dateFormat.format(value)}}, y: {ticks: {maxTicksLimit: 6}}}
+  const readings = [...timeline].sort((a, b) => a.time - b.time);
+  const firstTime = readings[0]?.time;
+  const lastTime = readings[readings.length - 1]?.time;
+  const bounds = firstTime < lastTime ? {min: firstTime, max: lastTime} : {};
+
+  for (const [index, panel] of comparisons.entries()) {
+    panel.title.textContent = `Comparação ${index + 1}`;
+    const missing = panel.sensors.filter(sensor => !readings.some(item => Number.isFinite(item[sensor.key])));
+    panel.status.textContent = historyError || (!timeLoaded ? 'Carregando histórico…'
+      : missing.length === panel.sensors.length ? 'Sem leituras dos sensores selecionados no período.'
+      : missing.length ? 'Sem leituras no período: ' + missing.map(sensor => sensor.name).join(', ') + '.' : '');
+    panel.area.hidden = !timeLoaded || !!historyError || missing.length === panel.sensors.length;
+    if (panel.area.hidden) continue;
+    if (typeof Chart !== 'function') {
+      panel.status.textContent = 'O gráfico está indisponível. Os dados podem ser baixados em CSV.';
+      panel.area.hidden = true;
+      continue;
     }
-  });
-  byId('historyChart').setAttribute('aria-label', 'Histórico de ' + label);
-  const dataset = chart.data.datasets[0];
-  Object.assign(dataset, {label, data: points, borderColor: color('--green'), backgroundColor: color('--green') + '18', pointRadius: points.length < 3 ? 4 : 0});
-  for (const scale of Object.values(chart.options.scales)) {
-    scale.grid.color = color('--edge');
-    scale.ticks.color = color('--muted');
+    const datasets = panel.sensors.map((sensor, position) => ({
+      label: sensor.name + (sensor.unit ? ` (${sensor.unit})` : ''),
+      data: readings.map(item => ({x: item.time, y: Number.isFinite(item[sensor.key]) ? item[sensor.key] : null})),
+      yAxisID: position === 0 ? 'left' : 'right',
+      borderColor: color(`--sensor-${sensors.indexOf(sensor) + 1}`),
+      backgroundColor: color(`--sensor-${sensors.indexOf(sensor) + 1}`),
+      borderWidth: 2, fill: false, tension: .15, spanGaps: false,
+      pointRadius: readings.length < 3 ? 4 : 0,
+      pointHoverRadius: 4
+    }));
+    const scales = {
+      x: {
+        type: 'linear', ...bounds,
+        grid: {color: color('--edge')},
+        ticks: {color: color('--muted'), maxRotation: 0, maxTicksLimit: panel.area.clientWidth < 600 ? 3 : 5,
+          callback: value => dateFormat.format(value)}
+      }
+    };
+    for (const [position, sensor] of panel.sensors.entries()) {
+      const axis = position === 0 ? 'left' : 'right';
+      scales[axis] = {
+        type: 'linear', position: axis,
+        title: {display: true, text: datasets[position].label, color: datasets[position].borderColor},
+        grid: {color: color('--edge'), drawOnChartArea: position === 0},
+        ticks: {color: datasets[position].borderColor, maxTicksLimit: 6}
+      };
+    }
+    panel.canvas.setAttribute('aria-label', 'Histórico: ' + datasets.map(dataset =>
+      `${dataset.label}, eixo ${dataset.yAxisID === 'left' ? 'esquerdo' : 'direito'}`).join('; '));
+    if (!panel.chart) panel.chart = new Chart(panel.canvas, {
+      type: 'line', data: {datasets: []},
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false, parsing: false,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {
+          legend: {display: true, onClick: () => {}, labels: {usePointStyle: true, pointStyle: 'line'}},
+          tooltip: {callbacks: {
+            title: items => dateFormat.format(items[0].parsed.x),
+            label: item => {
+              const sensor = panel.sensors[item.datasetIndex];
+              const value = item.parsed.y.toLocaleString('pt-BR', {
+                minimumFractionDigits: sensor.decimals, maximumFractionDigits: sensor.decimals
+              });
+              return `${sensor.name}: ${value}${sensor.unit ? ' ' + sensor.unit : ''}`;
+            }
+          }}
+        }
+      }
+    });
+    panel.chart.data.datasets = datasets;
+    panel.chart.options.scales = scales;
+    panel.chart.options.plugins.legend.labels.color = color('--ink');
+    panel.chart.resize();
+    panel.chart.update('none');
   }
-  chart.resize();
-  chart.update('none');
 }
+
+// Preserve the initial oxygen view; every other card toggles independently.
+toggleSensor(sensors[0]);
 
 async function readHistory(cutoff = -Infinity, isCurrent = () => true) {
   const readings = [];
@@ -201,8 +286,11 @@ byId('csvBtn').addEventListener('click', async event => {
 });
 
 async function updateTelemetry() {
-  if (!accessToken) return;
+  if (!accessToken || telemetryBusy) return;
+  clearTimeout(telemetryTimer);
+  telemetryBusy = true;
   try {
+    await measurement.refreshIfDue();
     recent = normalizePage(await apiFetch('/history?limit=60'));
     renderSummary();
     pill(byId('apiStatus'), 'API conectada', 'good');
@@ -210,8 +298,17 @@ async function updateTelemetry() {
   } catch {
     pill(byId('apiStatus'), 'API indisponível', 'danger');
     renderSummary();
+  } finally {
+    telemetryBusy = false;
+    clearTimeout(telemetryTimer);
+    if (accessToken) telemetryTimer = setTimeout(updateTelemetry, measurement.values.poll_interval_ms);
   }
-  if (accessToken) setTimeout(updateTelemetry, 10000);
 }
+
+window.addEventListener('measurement-settings-changed', () => {
+  renderSummary();
+  clearTimeout(telemetryTimer);
+  if (accessToken) telemetryTimer = setTimeout(updateTelemetry, measurement.values.poll_interval_ms);
+});
 
 openSession();
