@@ -132,8 +132,8 @@ Os testes Python simulam os clientes AWS. Os testes do painel em `tests/dashboar
 
 ---
 
-Desenvolvido por: 
-    Guilherme Santos Reis
-    Pedro Augusto Merisio
+### Desenvolvido por: 
+- Guilherme Santos Reis
+- Pedro Augusto Merisio
 
 Universidade Tecnológica Federal do Paraná - Campus Pato Branco
